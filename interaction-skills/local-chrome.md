@@ -30,6 +30,8 @@ browser-harness --doctor
 
 If Chrome is not running at all, the harness launches it automatically and retries.
 
+**Daemon will not start? Check the browser before trusting the error.** `DevToolsActivePort not found — enable chrome://inspect` also fires when Chrome is closed, the toggle is already on, and another Chromium browser (Arc, Brave) is open and masking it. Trust live state, not the message or the file: is the Chrome process running, does the port in `DevToolsActivePort` accept TCP? A stale port file from a closed session is normal. The harness launches a closed Chrome itself and retries; only when that launch fails, open Chrome manually (`open -a "Google Chrome"` on macOS) and retry. Chrome shows the Allow popup per connection even with the toggle on: approve it when it appears, or run `browser-harness mac-approve` from another shell (with the same `BU_NAME` as the waiting command for a named daemon) instead of retrying.
+
 If Chrome is running but remote debugging is not enabled, the harness opens:
 
 ```text
