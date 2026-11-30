@@ -951,7 +951,7 @@ def test_set_session_revalidates_after_concurrent_replacement():
         send = d.cdp.send_raw
 
         async def stall_enable(method, params=None, session_id=None):
-            if method == "Network.enable" and session_id == sid_a and not in_switch.is_set():
+            if method == "Network.enable" and session_id == sid_a and not d.owners["a"].lock.locked() and not in_switch.is_set():
                 in_switch.set()
                 await resume_switch.wait()
             return await send(method, params, session_id)
