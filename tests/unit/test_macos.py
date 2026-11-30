@@ -75,14 +75,14 @@ def test_mac_approve_script_has_locale_independent_fallback(monkeypatch):
     assert (status, detail) == ("ready", None)
     script = calls[0][1]["input"]
     assert "Allow remote debugging?" in script
-    assert "entire contents" in script
-    assert "position of" in script
+    assert "UI elements of nodeRef" in script
+    assert "position of nodeRef" in script
     # The fallback branch itself: reached for non-English sheets, guarded by
     # the three-button + URL-copy identification, and it presses the button.
     assert "else if my clickRightmostButton(s)" in script
-    assert "buttonCount is 3" in script
-    assert "mentionsUrl" in script
-    assert 'perform action "AXPress" of bestRef' in script
+    assert "(buttonCount of stateRec) is 3" in script
+    assert "(mentionsUrl of stateRec)" in script
+    assert 'perform action "AXPress" of (bestRef of stateRec)' in script
 
 
 def test_mac_approve_returns_not_found_without_a_prompt(monkeypatch):

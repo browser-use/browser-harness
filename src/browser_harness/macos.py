@@ -48,6 +48,33 @@ _APPLESCRIPT = r'''using terms from application "System Events"
         return false
     end clickAllow
 
+    on scanApprovalSheet(nodeRef, stateRec)
+        -- Recursive UI-elements walk (same traversal as clickAllow): Chrome's
+        -- `entire contents of sheetRef` returns empty on macOS, while
+        -- `UI elements of nodeRef` reaches every button and static text.
+        try
+            set r to (role of nodeRef as text)
+            if r is "AXButton" then
+                set buttonCount of stateRec to (buttonCount of stateRec) + 1
+                set pos to position of nodeRef
+                set bx to item 1 of pos
+                if (bestRef of stateRec) is missing value or bx > (bestX of stateRec) then
+                    set bestX of stateRec to bx
+                    set bestRef of stateRec to nodeRef
+                end if
+            else if r is "AXStaticText" then
+                if (value of nodeRef as text) contains "URL" then
+                    set mentionsUrl of stateRec to true
+                end if
+            end if
+        end try
+        try
+            repeat with childRef in UI elements of nodeRef
+                my scanApprovalSheet(childRef, stateRec)
+            end repeat
+        end try
+    end scanApprovalSheet
+
     on clickRightmostButton(sheetRef)
         -- Locale-independent fallback: the sheet title and button titles are
         -- localized (e.g. Russian), so name matching cannot find them.
@@ -56,28 +83,10 @@ _APPLESCRIPT = r'''using terms from application "System Events"
         -- access ("any URL" in English, "URL" survives most localizations).
         -- Fail closed on anything else. In a macOS alert sheet the default
         -- action is the rightmost button, whatever the UI language.
-        set bestRef to missing value
-        set bestX to 0
-        set buttonCount to 0
-        set mentionsUrl to false
-        try
-            repeat with elRef in entire contents of sheetRef
-                try
-                    if (role of elRef as text) is "AXButton" then
-                        set buttonCount to buttonCount + 1
-                        set bx to item 1 of (position of elRef)
-                        if bestRef is missing value or bx > bestX then
-                            set bestX to bx
-                            set bestRef to elRef
-                        end if
-                    else if (role of elRef as text) is "AXStaticText" then
-                        if (value of elRef as text) contains "URL" then set mentionsUrl to true
-                    end if
-                end try
-            end repeat
-        end try
-        if buttonCount is 3 and mentionsUrl and bestRef is not missing value then
-            perform action "AXPress" of bestRef
+        set stateRec to {bestRef:missing value, bestX:0, buttonCount:0, mentionsUrl:false}
+        my scanApprovalSheet(sheetRef, stateRec)
+        if (buttonCount of stateRec) is 3 and (mentionsUrl of stateRec) and (bestRef of stateRec) is not missing value then
+            perform action "AXPress" of (bestRef of stateRec)
             return true
         end if
         return false
