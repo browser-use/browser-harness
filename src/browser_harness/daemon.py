@@ -509,6 +509,8 @@ class Daemon:
         self.owners = {}         # owner key -> Owner
         self.tab_owner = {}      # target_id -> owner key
         self.session_owner = {}  # session_id -> owner key
+        self.session_requests = {}  # session_id -> number of in-flight client commands
+        self.retiring_sessions = set()  # superseded sessions awaiting detach
         self.info = {}           # target_id -> latest targetInfo
         self.downloads = {}      # download guid -> owner key, while the download runs
         self.stop = None         # asyncio.Event, set inside start()
@@ -672,6 +674,7 @@ class Daemon:
 
     async def _session(self, key, o, tid):
         """The owner's session on its tab, attached once on first use. A gone tab raises tab-closed."""
+        orphan = err = None
         async with o.lock:
             sid = o.tabs.get(tid)
             if tid in o.tabs and sid is None:
@@ -686,25 +689,52 @@ class Daemon:
                     self.own_targets.add(tid)
                     await self._enable_default_domains(sid)
                     self._mark(key, tid)
+                elif sid:
+                    orphan = sid
             if tid not in o.tabs:
                 o.gone = None
-                raise RuntimeError(self._closed(o, tid))
-            return sid  # never None: a command without a session would run at browser level
+                err = self._closed(o, tid)
+        if orphan:
+            await _silent(asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": orphan}), timeout=2))
+        if err is not None:
+            raise RuntimeError(err)
+        return sid  # never None: a command without a session would run at browser level
 
     async def _switch(self, key, o, tid):
         """Attach tid if needed and make it the owner's current tab, in one round of calls.
         Only the current tab streams Network events, so a busy background tab cannot push the
         current tab's events out of the owner's ring. The current tab moves only on success."""
         old = o.tabs.get(o.current) if o.current != tid else None
+        existing = o.tabs.get(tid)
 
-        async def network(verb, sid):
-            if sid:
-                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))
-        sid, *_ = await asyncio.gather(self._session(key, o, tid), network("disable", old),
-                                       network("enable", old and o.tabs.get(tid)), return_exceptions=True)
+        async def network(verb, sid, check_stale=False):
+            if not sid:
+                return False
+            try:
+                await asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2)
+            except Exception as e:
+                if check_stale and "Session with given id not found" in str(e):
+                    return True
+            return False
+
+        sid, _, stale = await asyncio.gather(
+            self._session(key, o, tid), network("disable", old),
+            network("enable", existing, check_stale=True), return_exceptions=True,
+        )
         if isinstance(sid, BaseException):
             await network("enable", old)
             raise sid
+        if stale is True:
+            log(f"stale session {existing}, re-attaching {tid}")
+            async with o.lock:
+                if o.tabs.get(tid) == existing:
+                    o.tabs[tid] = None
+                    self.session_owner.pop(existing, None)
+            try:
+                sid = await self._session(key, o, tid)
+            except BaseException:
+                await network("enable", old)
+                raise
         o.current = tid
         self._save()
         return sid
@@ -1182,13 +1212,26 @@ class Daemon:
                 return self._taken(o, sid, "session")
             o.gone = None
             await self._take(key, tid, current=False)
-            async with o.lock:
-                if sid and tid in o.tabs and o.tabs[tid] is None:
-                    o.tabs[tid], self.session_owner[sid] = sid, key
-                    self.own_targets.add(tid)
-                    await self._enable_default_domains(sid)
-                    self._mark(key, tid)
-            return {"target_id": tid, "session_id": await self._switch(key, o, tid)}
+            detach_now = None
+            try:
+                async with o.lock:
+                    if sid in self.retiring_sessions:
+                        return {"error": "Session with given id not found"}
+                    if sid and tid in o.tabs and o.tabs[tid] != sid:
+                        # A 0.1.13 client ignores this reply and keeps using the session
+                        # it just attached. Adopt it and retire the superseded session.
+                        detach_now = self._retire_session(o.tabs[tid])
+                        o.tabs[tid], self.session_owner[sid] = sid, key
+                        self.own_targets.add(tid)
+                        await self._enable_default_domains(sid)
+                        self._mark(key, tid)
+                    elif sid and tid not in o.tabs:
+                        # Closed before the lock: the incoming session is an orphan.
+                        detach_now = self._retire_session(sid)
+                return {"target_id": tid, "session_id": await self._switch(key, o, tid)}
+            finally:
+                if detach_now:
+                    await self._detach_retiring_session(detach_now)
         if meta == "new_tab":
             o.gone = None
             reuse = req.get("reuse") and o.current and is_blank(self.info.get(o.current, {}).get("url", "-"))
@@ -1232,7 +1275,7 @@ class Daemon:
         if sid:  # an explicit session gets exactly that session, never a redirect
             if self.session_owner.get(sid, key) != key:
                 return self._taken(o, sid, "session")
-            return {"result": await self.cdp.send_raw(method, params, session_id=sid)}
+            return {"result": await self._send_on_session(sid, method, params)}
         if o.gone:
             gone, o.gone = o.gone, None
             return {"error": gone}
@@ -1241,7 +1284,7 @@ class Daemon:
         if method in ("Page.navigate", "Page.reload"):
             self.captcha_finished.pop(tid, None)  # the agent left that page: its solve is no answer
         try:
-            return {"result": await self.cdp.send_raw(method, params, session_id=sid)}
+            return {"result": await self._send_on_session(sid, method, params)}
         except Exception as e:
             if "Session with given id not found" not in str(e):
                 raise
@@ -1249,8 +1292,38 @@ class Daemon:
         async with o.lock:
             if o.tabs.get(tid) == sid:
                 o.tabs[tid] = None
+                self.session_owner.pop(sid, None)
         sid = await self._session(key, o, tid)  # raises tab-closed when the tab is gone
-        return {"result": await self.cdp.send_raw(method, params, session_id=sid)}
+        return {"result": await self._send_on_session(sid, method, params)}
+
+    async def _send_on_session(self, sid, method, params):
+        if sid in self.retiring_sessions:
+            raise RuntimeError("Session with given id not found")
+        self.session_requests[sid] = self.session_requests.get(sid, 0) + 1
+        try:
+            return await self.cdp.send_raw(method, params, session_id=sid)
+        finally:
+            remaining = self.session_requests[sid] - 1
+            if remaining:
+                self.session_requests[sid] = remaining
+            else:
+                self.session_requests.pop(sid)
+                if sid in self.retiring_sessions:
+                    await self._detach_retiring_session(sid)
+
+    def _retire_session(self, sid):
+        if sid:
+            self.retiring_sessions.add(sid)
+            if not self.session_requests.get(sid):
+                return sid
+        return None  # the final command detaches the session
+
+    async def _detach_retiring_session(self, sid):
+        try:
+            await _silent(asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": sid}), timeout=2))
+        finally:
+            self.session_owner.pop(sid, None)
+            self.retiring_sessions.discard(sid)
 
 
 def _ipc_handler(d):

@@ -700,6 +700,246 @@ def test_set_session_never_takes_another_owners_tab():
     assert d.tab_owner == {"tab-1": "a"} and d.owners["a"].current == "tab-1"
 
 
+def test_set_session_adopts_fresh_session_and_detaches_superseded_on_already_attached_tab():
+    """Issue #1014: a 0.1.13 client attaches a fresh session before every set_session and
+    ignores the daemon reply, so each fresh session is adopted and the superseded one detached."""
+    d = _daemon()
+    _run(d, cmd("a"))
+    original = d.owners["a"].tabs["tab-1"]
+
+    duplicates = []
+    returned = []
+    for _ in range(5):
+        [attach] = _run(d, cmd("a", "Target.attachToTarget", targetId="tab-1", flatten=True))
+        dup = attach["result"]["sessionId"]
+        duplicates.append(dup)
+        [r] = _run(d, meta("a", "set_session", session_id=dup, target_id="tab-1"))
+        returned.append(r["session_id"])
+
+    assert returned == duplicates
+    assert [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == [original, *duplicates[:-1]]
+    assert original in d.cdp.stale and duplicates[-1] not in d.cdp.stale
+    assert all(dup in d.cdp.stale and dup not in d.session_owner for dup in duplicates[:-1])
+    assert d.session_owner == {duplicates[-1]: "a"} and d.owners["a"].tabs["tab-1"] == duplicates[-1]
+
+
+def test_set_session_switching_back_and_forth_detaches_superseded():
+    d = _daemon(PERSON)
+    _run(d, cmd("a"))
+    first = d.owners["a"].tabs["tab-1"]
+
+    [attach_b] = _run(d, cmd("a", "Target.attachToTarget", targetId="person-tab", flatten=True))
+    second = attach_b["result"]["sessionId"]
+    [to_b] = _run(d, meta("a", "set_session", session_id=second, target_id="person-tab"))
+
+    [attach_a_again] = _run(d, cmd("a", "Target.attachToTarget", targetId="tab-1", flatten=True))
+    dup_a = attach_a_again["result"]["sessionId"]
+    [back_to_a] = _run(d, meta("a", "set_session", session_id=dup_a, target_id="tab-1"))
+
+    assert to_b == {"target_id": "person-tab", "session_id": second}
+    assert back_to_a == {"target_id": "tab-1", "session_id": dup_a}
+    assert [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == [first]
+    assert first in d.cdp.stale and first not in d.session_owner and dup_a not in d.cdp.stale
+    assert d.session_owner == {dup_a: "a", second: "a"}
+    assert ("Network.disable", {}, first) in d.cdp.calls
+    assert ("Network.disable", {}, second) in d.cdp.calls
+    assert d.cdp.sent("Network.enable")[-1] == dup_a
+
+
+def test_set_session_with_same_session_id_does_not_detach_it():
+    d = _daemon()
+    _run(d, cmd("a"))
+    original = d.owners["a"].tabs["tab-1"]
+
+    [r] = _run(d, meta("a", "set_session", session_id=original, target_id="tab-1"))
+
+    assert r == {"target_id": "tab-1", "session_id": original}
+    assert d.cdp.sent("Target.detachFromTarget") == []
+    assert original not in d.cdp.stale and d.session_owner == {original: "a"}
+
+
+def test_set_session_ignores_detach_failure_when_superseded_session_is_already_gone():
+    d = _daemon()
+    _run(d, cmd("a"))
+    original = d.owners["a"].tabs["tab-1"]
+    [attach] = _run(d, cmd("a", "Target.attachToTarget", targetId="tab-1", flatten=True))
+    dup = attach["result"]["sessionId"]
+    d.cdp.fail["Target.detachFromTarget"] = RuntimeError("No session with given id")
+
+    [r] = _run(d, meta("a", "set_session", session_id=dup, target_id="tab-1"))
+
+    assert r == {"target_id": "tab-1", "session_id": dup}
+    assert original not in d.session_owner and d.owners["a"].tabs["tab-1"] == dup and dup not in d.cdp.stale
+
+
+def test_set_session_detaches_orphan_if_tab_closed_before_lock():
+    d = _daemon(PERSON)
+    _run(d, cmd("a"))
+    [attach] = _run(d, cmd("a", "Target.attachToTarget", targetId="person-tab", flatten=True))
+    sid = attach["result"]["sessionId"]
+    real_take = d._take
+
+    async def drop_after_take(key, tid, **how):
+        await real_take(key, tid, **how)
+        if tid == "person-tab":
+            d._drop(tid)
+    d._take = drop_after_take
+
+    [r] = _run(d, meta("a", "set_session", session_id=sid, target_id="person-tab"))
+
+    assert r["error"].startswith("tab-closed: your tab person-tab")
+    assert [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == [sid]
+    assert sid in d.cdp.stale and sid not in d.session_owner and "person-tab" not in d.owners["a"].tabs
+
+
+def test_set_session_recovers_when_adopted_session_is_already_stale():
+    d = _daemon()
+    _run(d, cmd("a"))
+    original = d.owners["a"].tabs["tab-1"]
+    [attach] = _run(d, cmd("a", "Target.attachToTarget", targetId="tab-1", flatten=True))
+    dup = attach["result"]["sessionId"]
+    d.cdp.stale.add(dup)
+
+    [r] = _run(d, meta("a", "set_session", session_id=dup, target_id="tab-1"))
+
+    assert r["session_id"] not in (original, dup) and d.owners["a"].tabs["tab-1"] == r["session_id"]
+    assert [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == [original]
+    assert dup not in d.session_owner and original not in d.session_owner
+
+
+def test_switch_tab_reuses_live_session_without_reattaching():
+    d = _daemon(PERSON)
+    _run(d, cmd("a"))
+    first = d.owners["a"].tabs["tab-1"]
+
+    same = [r["session_id"] for r in _run(d, *(meta("a", "switch_tab", target_id="tab-1") for _ in range(5)))]
+    to_b, back_to_a = _run(d, meta("a", "switch_tab", target_id="person-tab"), meta("a", "switch_tab", target_id="tab-1"))
+
+    assert set(same) == {first}
+    assert back_to_a["session_id"] == first
+    assert [p["targetId"] for m, p, _s in d.cdp.calls if m == "Target.attachToTarget"] == ["tab-1", "person-tab"]
+    assert d.session_owner == {first: "a", to_b["session_id"]: "a"}
+
+
+def test_switch_tab_reattaches_when_cached_session_is_stale():
+    d = _daemon(PERSON)
+    _run(d, cmd("a"))
+    stale_a = d.owners["a"].tabs["tab-1"]
+    d.cdp.stale.add(stale_a)
+
+    # Same-tab switch detects the stale session and reattaches cleanly
+    [reattached] = _run(d, meta("a", "switch_tab", target_id="tab-1"))
+    fresh_a = reattached["session_id"]
+    assert fresh_a != stale_a and stale_a not in d.session_owner and d.owners["a"].tabs["tab-1"] == fresh_a
+
+    # Switching away and back when the background tab's session went stale also reattaches
+    _run(d, meta("a", "switch_tab", target_id="person-tab"))
+    d.cdp.stale.add(fresh_a)
+    [back] = _run(d, meta("a", "switch_tab", target_id="tab-1"))
+    assert back["session_id"] not in (stale_a, fresh_a)
+    assert fresh_a not in d.session_owner
+    assert d.owners["a"].current == "tab-1"
+
+
+def test_switch_tab_keeps_old_tab_when_stale_target_was_also_closed():
+    d = _daemon(PERSON)
+    _run(d, cmd("a"), meta("a", "switch_tab", target_id="person-tab"))
+    stale_a = d.owners["a"].tabs["tab-1"]
+    person_sid = d.owners["a"].tabs["person-tab"]
+    d.cdp.stale.add(stale_a)
+    real = d.cdp.send_raw
+
+    async def close_after_info(method, params=None, session_id=None):
+        r = await real(method, params, session_id)
+        if method == "Target.getTargetInfo" and params["targetId"] == "tab-1":
+            d.cdp.pages.pop("tab-1", None)
+        return r
+    d.cdp.send_raw = close_after_info
+
+    [r] = _run(d, meta("a", "switch_tab", target_id="tab-1"))
+
+    assert r["error"].startswith("tab-closed: your tab tab-1")
+    assert d.owners["a"].current == "person-tab"
+    assert [m for m, _p, s in d.cdp.calls if s == person_sid and m.startswith("Network.")][-2:] == ["Network.disable", "Network.enable"]
+
+
+def test_session_detaches_orphan_if_tab_dropped_while_attaching():
+    d = _daemon(("popup", "https://login.example/"))
+    _run(d, cmd("a"))
+    attached = []
+    real = d.cdp.send_raw
+
+    async def drop_on_attach(method, params=None, session_id=None):
+        r = await real(method, params, session_id)
+        if method == "Target.attachToTarget" and params["targetId"] == "popup":
+            attached.append(r["sessionId"])
+            d._drop("popup", "taken")
+        return r
+    d.cdp.send_raw = drop_on_attach
+
+    [r] = _run(d, meta("a", "switch_tab", target_id="popup"))
+
+    assert r["error"].startswith("tab-closed: your tab popup")
+    assert attached and [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == attached
+
+
+def test_set_session_legacy_v0_1_13_ignoring_reply_keeps_its_session_live():
+    """Pinned v0.1.13 helpers.switch_tab() attaches a fresh session, calls set_session,
+    then returns the raw session id it attached, ignoring the daemon reply. A repeated
+    switch must therefore keep that incoming session live and detach the superseded one."""
+    d = _daemon(("tab-a", "https://a.example/"), ("tab-b", "https://b.example/"))
+
+    def legacy_switch(tid):
+        [attach] = _run(d, cmd("a", "Target.attachToTarget", targetId=tid, flatten=True))
+        sid = attach["result"]["sessionId"]
+        _run(d, meta("a", "set_session", session_id=sid, target_id=tid))  # reply ignored, as in v0.1.13
+        return sid
+
+    sid1 = legacy_switch("tab-a")
+    [typed1] = _run(d, {**cmd("a"), "session_id": sid1})
+    sid2 = legacy_switch("tab-b")
+    sid3 = legacy_switch("tab-a")
+    [typed3] = _run(d, {**cmd("a"), "session_id": sid3})
+
+    assert typed1 == {"result": {}} and typed3 == {"result": {}}
+    assert [p["sessionId"] for m, p, _s in d.cdp.calls if m == "Target.detachFromTarget"] == [sid1]
+    assert sid1 in d.cdp.stale and sid3 not in d.cdp.stale and sid2 not in d.cdp.stale
+    assert d.owners["a"].tabs == {"tab-a": sid3, "tab-b": sid2} and d.owners["a"].current == "tab-a"
+    assert d.session_owner == {sid2: "a", sid3: "a"}
+    assert d.cdp.sent("Input.insertText") == [sid1, sid3]
+    assert ("Network.disable", {}, sid2) in d.cdp.calls and d.cdp.sent("Network.enable")[-1] == sid3
+
+
+def test_set_session_waits_for_commands_before_detaching_superseded_session():
+    d = _daemon(("tab-a", "https://a.example/"))
+
+    async def go():
+        old = (await d.handle(meta("a", "switch_tab", target_id="tab-a")))["session_id"]
+        attached = await d.handle(cmd("a", "Target.attachToTarget", targetId="tab-a", flatten=True))
+        incoming = attached["result"]["sessionId"]
+        started, finish = asyncio.Event(), asyncio.Event()
+        send = d.cdp.send_raw
+
+        async def capture(method, params=None, session_id=None):
+            if method == "Page.captureScreenshot":
+                started.set()
+                await finish.wait()
+            return await send(method, params, session_id)
+
+        d.cdp.send_raw = capture
+        pending = asyncio.create_task(d.handle({**cmd("a", "Page.captureScreenshot"), "session_id": old}))
+        await started.wait()
+        switched = await d.handle(meta("a", "set_session", target_id="tab-a", session_id=incoming))
+        assert switched["session_id"] == incoming
+        assert old not in d.cdp.stale
+        assert await d.handle({**cmd("a"), "session_id": old}) == {"error": "Session with given id not found"}
+        finish.set()
+        assert await pending == {"result": {}}
+        assert old in d.cdp.stale and old not in d.session_owner
+
+    asyncio.run(go())
+
+
 def test_auto_attached_child_sessions_belong_to_their_owner():
     d = _daemon()
     _run(d, cmd("a"))
