@@ -940,6 +940,64 @@ def test_set_session_waits_for_commands_before_detaching_superseded_session():
     asyncio.run(go())
 
 
+def test_set_session_revalidates_after_concurrent_replacement():
+    d = _daemon(("tab-a", "https://a.example/"))
+
+    async def go():
+        await d.handle(meta("a", "switch_tab", target_id="tab-a"))
+        sid_a = (await d.handle(cmd("a", "Target.attachToTarget", targetId="tab-a", flatten=True)))["result"]["sessionId"]
+        sid_b = (await d.handle(cmd("a", "Target.attachToTarget", targetId="tab-a", flatten=True)))["result"]["sessionId"]
+        in_switch, resume_switch = asyncio.Event(), asyncio.Event()
+        send = d.cdp.send_raw
+
+        async def stall_enable(method, params=None, session_id=None):
+            if method == "Network.enable" and session_id == sid_a and not in_switch.is_set():
+                in_switch.set()
+                await resume_switch.wait()
+            return await send(method, params, session_id)
+
+        d.cdp.send_raw = stall_enable
+        first = asyncio.create_task(d.handle(meta("a", "set_session", target_id="tab-a", session_id=sid_a)))
+        await in_switch.wait()
+        second = await d.handle(meta("a", "set_session", target_id="tab-a", session_id=sid_b))
+        assert second["session_id"] == sid_b
+        resume_switch.set()
+        first_res = await first
+        assert first_res["session_id"] == sid_b
+        assert sid_a in d.cdp.stale and sid_a not in d.session_owner
+
+    asyncio.run(go())
+
+
+def test_failed_detach_keeps_retiring_session_blocked_until_sweep_retries():
+    d = _daemon(("tab-a", "https://a.example/"))
+
+    async def go():
+        old = (await d.handle(meta("a", "switch_tab", target_id="tab-a")))["session_id"]
+        incoming = (await d.handle(cmd("a", "Target.attachToTarget", targetId="tab-a", flatten=True)))["result"]["sessionId"]
+        fail_once = {"fail": True}
+        send = d.cdp.send_raw
+
+        async def flaky_detach(method, params=None, session_id=None):
+            if method == "Target.detachFromTarget" and params.get("sessionId") == old and fail_once["fail"]:
+                fail_once["fail"] = False
+                raise RuntimeError("transient detach timeout")
+            return await send(method, params, session_id)
+
+        d.cdp.send_raw = flaky_detach
+        switched = await d.handle(meta("a", "set_session", target_id="tab-a", session_id=incoming))
+        assert switched["session_id"] == incoming
+        assert old in d.retiring_sessions and d.session_owner.get(old) == "a"
+        assert old not in d.cdp.stale
+        assert await d.handle({**cmd("a"), "session_id": old}) == {"error": "Session with given id not found"}
+
+        await d.sweep()
+        assert old in d.cdp.stale
+        assert old not in d.retiring_sessions and old not in d.session_owner
+
+    asyncio.run(go())
+
+
 def test_auto_attached_child_sessions_belong_to_their_owner():
     d = _daemon()
     _run(d, cmd("a"))

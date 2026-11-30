@@ -786,6 +786,9 @@ class Daemon:
         only if BH_IDLE_EXIT is set for it (its starter may come back hours later). Never the
         default local one (Chrome would ask to Allow again), never a Cloud one (exit stops
         the browser), never one a client requires to exist."""
+        for sid in list(self.retiring_sessions):
+            if not self.session_requests.get(sid):
+                await self._detach_retiring_session(sid)
         for key, o in list(self.owners.items()):
             idle = time.time() - o.seen
             if idle <= OWNER_IDLE:
@@ -890,8 +893,10 @@ class Daemon:
             if o.current == tid:
                 o.gone = f"tab-crashed: your tab {tid} {self.info.get(tid, {}).get('url', '')} crashed. Nothing was sent. Call goto_url(url) to reload it or new_tab(url)."
         elif method == "Target.detachedFromTarget":
-            o = self.owners.get(self.session_owner.pop(p.get("sessionId"), None))
-            if o and o.tabs.get(tid) == p.get("sessionId"):
+            detached_sid = p.get("sessionId")
+            self.retiring_sessions.discard(detached_sid)
+            o = self.owners.get(self.session_owner.pop(detached_sid, None))
+            if o and o.tabs.get(tid) == detached_sid:
                 o.tabs[tid] = None  # reattached on next use
 
     def _share_captcha_event(self, method, params):
@@ -1228,7 +1233,16 @@ class Daemon:
                     elif sid and tid not in o.tabs:
                         # Closed before the lock: the incoming session is an orphan.
                         detach_now = self._retire_session(sid)
-                return {"target_id": tid, "session_id": await self._switch(key, o, tid)}
+                selected = await self._switch(key, o, tid)
+                async with o.lock:
+                    if tid not in o.tabs:
+                        return {"error": self._closed(o, tid)}
+                    current = o.tabs.get(tid)
+                    if current and current not in self.retiring_sessions:
+                        selected = current
+                    elif selected in self.retiring_sessions or current is None:
+                        return {"error": "Session with given id not found"}
+                return {"target_id": tid, "session_id": selected}
             finally:
                 if detach_now:
                     await self._detach_retiring_session(detach_now)
@@ -1320,10 +1334,13 @@ class Daemon:
 
     async def _detach_retiring_session(self, sid):
         try:
-            await _silent(asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": sid}), timeout=2))
-        finally:
-            self.session_owner.pop(sid, None)
-            self.retiring_sessions.discard(sid)
+            await asyncio.wait_for(self.cdp.send_raw("Target.detachFromTarget", {"sessionId": sid}), timeout=2)
+        except Exception as e:
+            if "No session with given id" not in str(e) and "Session with given id not found" not in str(e):
+                log(f"detach failed for retiring session {sid}: {e}")
+                return
+        self.session_owner.pop(sid, None)
+        self.retiring_sessions.discard(sid)
 
 
 def _ipc_handler(d):
