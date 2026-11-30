@@ -153,6 +153,23 @@ def _cloud_auth_configured():
         return False
 
 
+def _autospawn_kwargs():
+    """POST /browsers fields for BU_AUTOSPAWN. BU_BROWSER_TIMEOUT (minutes, 1..240) caps
+    the cloud browser's lifetime server-side, so a daemon that never shuts down (killed
+    owner, no idle exit) cannot bill for the API default (60 min)."""
+    raw = os.environ.get("BU_BROWSER_TIMEOUT", "").strip()
+    if not raw:
+        return {}
+    try:
+        minutes = int(raw)
+    except ValueError:
+        minutes = 0
+    if not 1 <= minutes <= 240:
+        print(f"{_cli_name()}: ignoring BU_BROWSER_TIMEOUT={raw!r}: want whole minutes 1..240", file=sys.stderr)
+        return {}
+    return {"timeout": minutes}
+
+
 def _print_captcha_note():
     """Captcha solves running, and finishes not yet shown, so the agent waits instead of reloading."""
     note = _captcha_note()
@@ -462,7 +479,7 @@ def _run(args):
                     and _cloud_auth_configured()
                     and os.environ.get("BU_AUTOSPAWN")
                 ):
-                    start_remote_daemon(NAME)
+                    start_remote_daemon(NAME, **_autospawn_kwargs())
                 ensure_daemon()
         except RuntimeError as e:
             # Setup/permission errors are instructions for calling agent
