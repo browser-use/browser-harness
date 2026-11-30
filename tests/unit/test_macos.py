@@ -170,6 +170,7 @@ def test_mac_approve_prefilters_running_processes():
     # `exists process <name>` stalls ~1.7s per absent browser in System Events,
     # pushing a scan of 18 Chromium variants past the 5s osascript timeout.
     assert "name of every application process" in macos._APPLESCRIPT
+    assert "if runningNames contains bName" in macos._APPLESCRIPT
     assert "exists process" not in macos._APPLESCRIPT
 
 
