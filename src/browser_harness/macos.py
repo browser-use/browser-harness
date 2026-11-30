@@ -52,10 +52,15 @@ end using terms from
 set resultText to "not-found"
 set browserNames to {__BROWSERS__}
 tell application "System Events"
+    -- Fetch running process names once: per-browser existence checks stall
+    -- ~1.7s per absent browser in System Events, so scanning all 18 entries
+    -- easily exceeds the 5s osascript timeout and reports false accessibility-required.
+    set runningNames to name of every application process
     repeat with browserName in browserNames
         if resultText is "ready" then exit repeat
-        if exists process browserName then
-            tell process browserName
+        set bName to (browserName as text)
+        if runningNames contains bName then
+            tell process bName
                 repeat with w in windows
                     try
                         repeat with s in sheets of w
