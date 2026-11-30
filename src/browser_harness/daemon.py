@@ -486,6 +486,7 @@ class _PatientCDPClient(CDPClient):
 @dataclass
 class Owner:
     """One agent: the tabs it may drive, its current tab, its events and dialog."""
+    selection_generation: int = 0  # invalidates in-flight viewer selection checks
     tabs: dict = field(default_factory=dict)  # target_id -> session_id, None until first use
     current: str | None = None
     events: deque = field(default_factory=lambda: deque(maxlen=BUF))
@@ -613,6 +614,7 @@ class Daemon:
         if created:
             o.created.add(tid)
         if current:
+            o.selection_generation += 1
             o.current = tid
         self._save()
 
@@ -622,6 +624,7 @@ class Daemon:
         if key is None:
             return
         o = self.owners[key]
+        o.selection_generation += 1
         sid = o.tabs.pop(tid, None)
         self.session_owner.pop(sid, None)
         if sid and sid == o.dialog_session:
@@ -705,6 +708,7 @@ class Daemon:
         if isinstance(sid, BaseException):
             await network("enable", old)
             raise sid
+        o.selection_generation += 1
         o.current = tid
         self._save()
         return sid
@@ -857,11 +861,13 @@ class Daemon:
             self.info.pop(tid, None)
         elif method == "Target.targetCrashed" and (key := self.tab_owner.get(tid)):
             o = self.owners[key]
+            o.selection_generation += 1
             if o.current == tid:
                 o.gone = f"tab-crashed: your tab {tid} {self.info.get(tid, {}).get('url', '')} crashed. Nothing was sent. Call goto_url(url) to reload it or new_tab(url)."
         elif method == "Target.detachedFromTarget":
             o = self.owners.get(self.session_owner.pop(p.get("sessionId"), None))
             if o and o.tabs.get(tid) == p.get("sessionId"):
+                o.selection_generation += 1
                 o.tabs[tid] = None  # reattached on next use
 
     def _share_captcha_event(self, method, params):
@@ -1084,12 +1090,55 @@ class Daemon:
             ipc.clear_remote_marker(NAME)  # explicit stop: the name is free again
             self.stop.set()
             return {"ok": True}
+        if meta == "viewer_selection":
+            if os.environ.get("BU_VIEWER_SELECTION") != "1":
+                return {"error": "disabled"}
+            key = req.get("owner")
+            if not isinstance(key, str) or not key or key not in self.owners:
+                return {"error": "owner_required_or_unknown"}
+            return await self._viewer_selection(key, self.owners[key])
         key = req.get("owner") or "default"
         o = self.owner(key)
         try:
             return await (self._meta(key, o, meta, req) if meta else self._send(key, o, req))
         except Exception as e:
             return {"error": str(e)}
+
+    async def _viewer_selection(self, key, o):
+        """Read only: never create owners, tabs or sessions on a viewer's behalf."""
+        from .cdp_identity import browser_identity
+
+        tid = o.current
+        sid = o.tabs.get(tid)
+        if not tid or not sid or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key:
+            return {"error": "not_attached"}
+        cdp = self.cdp
+        if not cdp or not cdp.ws:
+            return {"error": "cdp_disconnected"}
+        ws, url, generation = cdp.ws, cdp.url, o.selection_generation
+        identity = browser_identity(url)
+        if identity is None:
+            return {"error": "browser_identity_unavailable"}
+        try:
+            info = (await asyncio.wait_for(
+                cdp.send_raw("Target.getTargetInfo", session_id=sid), timeout=2,
+            ))["targetInfo"]
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if "session" in message and ("not found" in message or "no session with given id" in message):
+                return {"error": "not_attached"}
+            return {"error": "cdp_disconnected"}
+        except Exception:
+            return {"error": "cdp_disconnected"}
+        if self.cdp is not cdp or cdp.ws is not ws or cdp.url != url:
+            return {"error": "cdp_disconnected"}
+        if (self.owners.get(key) is not o or o.selection_generation != generation
+                or o.current != tid or o.tabs.get(tid) != sid
+                or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key):
+            return {"error": "not_attached"}
+        if not isinstance(info, dict) or info.get("type") != "page" or info.get("targetId") != tid:
+            return {"error": "not_attached"}
+        return {"target_id": tid, "browser_identity": identity}
 
     async def _meta(self, key, o, meta, req):
         if meta == "drain_events":

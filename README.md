@@ -134,3 +134,20 @@ Bug fixes, documentation improvements, and agent-generated domain skills are wel
 ---
 
 [The Bitter Lesson of Agent Harnesses](https://browser-use.com/posts/bitter-lesson-agent-harnesses) · [Web Agents That Actually Learn](https://browser-use.com/posts/web-agents-that-actually-learn)
+
+### Selected-tab viewer handoff
+
+Set `BU_VIEWER_SELECTION=1` in the daemon environment to enable the read-only
+IPC request `{"meta":"viewer_selection","owner":"<owner>"}`. The viewer must
+choose the exact owner key used by the agent (`BH_OWNER`, host session ID, or
+explicitly `default`). Missing or unknown owners fail closed; the request never
+creates an owner, tab, or CDP session. The result contains only `target_id` and
+a `sha256-v1:` browser endpoint identity. The viewer must independently compute
+the same identity from its CDP WebSocket URL before following the target.
+
+Owner keys select state; they are not authorization credentials. IPC access is
+the security boundary (Unix socket permissions or Windows token). Endpoint
+identity hashes include credentials and query strings but are not secrets or
+authentication: low-entropy endpoint values may be guessed offline. Share IPC
+access and identity values only with trusted local processes. A selection is a
+snapshot, not a reservation; tabs can change or close after the response.
