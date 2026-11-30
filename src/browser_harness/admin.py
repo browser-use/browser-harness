@@ -625,7 +625,12 @@ def _approve_command(name=None):
 
 
 def _launch_and_wait_for_browser(name=None):
-    """Launch the browser in the background and wait up to 15 s for it to exist."""
+    """Launch the browser in the background and wait up to 15 s for it to be ready.
+
+    Tracks the launched profile's own DevTools port when known so another
+    running Chromium browser (Arc, Brave, ...) cannot satisfy the wait before
+    the launched browser is actually ready.
+    """
     import sys
     launched = _launch_browser()
     if launched is None:
@@ -634,9 +639,13 @@ def _launch_and_wait_for_browser(name=None):
         )
     hint = f"click Allow or run `{_approve_command(name)}`" if sys.platform == "darwin" else "click Allow"
     print(f'browser-harness: Chrome isn\'t running — launching it in the background. If Chrome shows an "Allow remote debugging?" popup, {hint}.', file=sys.stderr)
-    from .daemon import supported_browser_running
+    from .daemon import _devtools_port_live, supported_browser_running
+    profile = launched[1] if launched else None
     boot_deadline = time.time() + 15
-    while time.time() < boot_deadline and not supported_browser_running():
+    while time.time() < boot_deadline:
+        ready = _devtools_port_live(profile) if profile else supported_browser_running()
+        if ready:
+            break
         time.sleep(0.3)
     return launched
 
