@@ -98,7 +98,7 @@ def test_connecting_to_a_remote_browser_binds_the_name(monkeypatch, kind, marked
 
     monkeypatch.setattr(daemon, "log", lambda msg: None)
     monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1:1/devtools/browser/x")
-    monkeypatch.setattr(daemon, "CDPClient", FakeClient)
+    monkeypatch.setattr(daemon, "_SafeCDPClient", FakeClient)
     monkeypatch.setattr(daemon, "_PatientCDPClient", FakeClient)
     monkeypatch.setattr(daemon, "BROWSER_KIND", kind)
     monkeypatch.setattr(daemon, "REMOTE_ID", "b-1" if kind == "cloud" else None)

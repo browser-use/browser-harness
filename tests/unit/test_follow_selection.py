@@ -103,3 +103,67 @@ def test_identity_binds_endpoint_without_exposing_it():
     assert browser_identity(base) != browser_identity(base.replace("host", "other"))
     assert browser_identity("ws://host/devtools/browser/id") == browser_identity("ws://HOST:80/devtools/browser/id")
     assert browser_identity("ws://host/devtools/browser/id#fragment") is None
+
+
+def test_repeated_cancelled_cdp_requests_are_removed():
+    class Socket:
+        async def send(self, data):
+            pass
+
+    async def run():
+        client = daemon._PatientCDPClient("ws://localhost")
+        client.ws = Socket()
+        for _ in range(30):
+            try:
+                await asyncio.wait_for(client.send_raw("Target.getTargetInfo"), 0.001)
+            except TimeoutError:
+                pass
+            assert client.pending_requests == {}
+    asyncio.run(run())
+
+
+def test_crashed_selection_rejected_until_load_and_other_owner_unaffected(monkeypatch):
+    d, _ = setup_bound(monkeypatch)
+    o = d.owner("bob")
+    o.current, o.tabs["t2"] = "t2", "s2"
+    d.tab_owner["t2"], d.session_owner["s2"] = "bob", "bob"
+    async def run():
+        d._record_event("Target.targetCrashed", {"targetId": "t1"})
+        for _ in range(2):
+            assert await d.handle({"meta": "viewer_selection", "owner": "alice"}) == {"error": "not_attached"}
+        assert (await d.handle({"meta": "viewer_selection", "owner": "bob"}))["target_id"] == "t2"
+        d._record_event("Page.loadEventFired", {}, "s1")
+        assert (await d.handle({"meta": "viewer_selection", "owner": "alice"}))["target_id"] == "t1"
+    asyncio.run(run())
+
+
+def test_crash_during_selection_rejects_inflight_result(monkeypatch):
+    async def run():
+        d, _ = setup_bound(monkeypatch)
+        started, release = asyncio.Event(), asyncio.Event()
+        class Delayed(CDP):
+            async def send_raw(self, *args, **kwargs):
+                started.set()
+                await release.wait()
+                return await super().send_raw(*args, **kwargs)
+        d.cdp = Delayed()
+        task = asyncio.create_task(d.handle({"meta": "viewer_selection", "owner": "alice"}))
+        await started.wait()
+        d._record_event("Target.targetCrashed", {"targetId": "t1"})
+        release.set()
+        assert await task == {"error": "not_attached"}
+    asyncio.run(run())
+
+
+def test_failed_cdp_send_removes_pending_request():
+    class Socket:
+        async def send(self, data):
+            raise OSError("send failed")
+    async def run():
+        client = daemon._PatientCDPClient("ws://localhost")
+        client.ws = Socket()
+        import pytest
+        with pytest.raises(OSError, match="send failed"):
+            await client.send_raw("Target.getTargetInfo")
+        assert client.pending_requests == {}
+    asyncio.run(run())

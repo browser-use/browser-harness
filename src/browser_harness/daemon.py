@@ -469,7 +469,29 @@ def harness_opened_inspect():
         return False
 
 
-class _PatientCDPClient(CDPClient):
+class _SafeCDPClient(CDPClient):
+    """Remove unanswered requests when a send is cancelled or fails."""
+
+    async def send_raw(self, method, params=None, session_id=None):
+        if not self.ws:
+            raise RuntimeError("Client is not started. Call start() first or use as async context manager.")
+        self.msg_id += 1
+        request_id = self.msg_id
+        msg = {"id": request_id, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        future = asyncio.get_running_loop().create_future()
+        self.pending_requests[request_id] = future
+        try:
+            await self.ws.send(json.dumps(msg))
+            return await future
+        finally:
+            self.pending_requests.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+
+
+class _PatientCDPClient(_SafeCDPClient):
     """CDPClient whose local Chrome approval handshake has no deadline."""
 
     async def start(self):
@@ -509,6 +531,7 @@ class Daemon:
         self.cdp_ws = None
         self.owners = {}         # owner key -> Owner
         self.tab_owner = {}      # target_id -> owner key
+        self.crashed_tabs = set()  # target IDs awaiting a successful page load
         self.session_owner = {}  # session_id -> owner key
         self.info = {}           # target_id -> latest targetInfo
         self.downloads = {}      # download guid -> owner key, while the download runs
@@ -846,6 +869,7 @@ class Daemon:
         elif method in ("Page.loadEventFired", "Page.domContentEventFired"):
             for tid, sid in o.tabs.items():
                 if sid == session_id:
+                    self.crashed_tabs.discard(tid)
                     self._mark(key, tid)
 
     def _target_event(self, method, p):
@@ -858,8 +882,13 @@ class Daemon:
                 self._own(opener, tid, current=False)  # a popup belongs to its opener's owner; the person may have opened it
         elif method == "Target.targetDestroyed":
             self._drop(tid)
+            self.crashed_tabs.discard(tid)
             self.info.pop(tid, None)
-        elif method == "Target.targetCrashed" and (key := self.tab_owner.get(tid)):
+        elif method == "Target.targetCrashed":
+            self.crashed_tabs.add(tid)
+            key = self.tab_owner.get(tid)
+            if key is None:
+                return
             o = self.owners[key]
             o.selection_generation += 1
             if o.current == tid:
@@ -994,7 +1023,7 @@ class Daemon:
         self.stop = asyncio.Event()
         url = self.cdp_ws = get_ws_url()
         log(f"connecting to {_safe_connection_label(url)}")
-        self.cdp = _PatientCDPClient(url) if BROWSER_KIND == "local" else CDPClient(url)
+        self.cdp = _PatientCDPClient(url) if BROWSER_KIND == "local" else _SafeCDPClient(url)
         if BROWSER_KIND == "local":
             # Allow while this handshake is still parked on the popup
             log("handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
@@ -1110,7 +1139,7 @@ class Daemon:
 
         tid = o.current
         sid = o.tabs.get(tid)
-        if not tid or not sid or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key:
+        if not tid or not sid or tid in self.crashed_tabs or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key:
             return {"error": "not_attached"}
         cdp = self.cdp
         if not cdp or not cdp.ws:
@@ -1133,7 +1162,7 @@ class Daemon:
         if self.cdp is not cdp or cdp.ws is not ws or cdp.url != url:
             return {"error": "cdp_disconnected"}
         if (self.owners.get(key) is not o or o.selection_generation != generation
-                or o.current != tid or o.tabs.get(tid) != sid
+                or tid in self.crashed_tabs or o.current != tid or o.tabs.get(tid) != sid
                 or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key):
             return {"error": "not_attached"}
         if not isinstance(info, dict) or info.get("type") != "page" or info.get("targetId") != tid:
