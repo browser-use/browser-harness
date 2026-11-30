@@ -532,6 +532,7 @@ class Daemon:
         self.owners = {}         # owner key -> Owner
         self.tab_owner = {}      # target_id -> owner key
         self.crashed_tabs = set()  # target IDs awaiting a successful page load
+        self.unowned_crashes = {}  # crash generations that may have reloaded before attachment
         self.session_owner = {}  # session_id -> owner key
         self.info = {}           # target_id -> latest targetInfo
         self.downloads = {}      # download guid -> owner key, while the download runs
@@ -870,6 +871,7 @@ class Daemon:
             for tid, sid in o.tabs.items():
                 if sid == session_id:
                     self.crashed_tabs.discard(tid)
+                    self.unowned_crashes.pop(tid, None)
                     self._mark(key, tid)
 
     def _target_event(self, method, p):
@@ -883,11 +885,14 @@ class Daemon:
         elif method == "Target.targetDestroyed":
             self._drop(tid)
             self.crashed_tabs.discard(tid)
+            self.unowned_crashes.pop(tid, None)
             self.info.pop(tid, None)
         elif method == "Target.targetCrashed":
             self.crashed_tabs.add(tid)
             key = self.tab_owner.get(tid)
+            self.unowned_crashes.pop(tid, None)
             if key is None:
+                self.unowned_crashes[tid] = object()
                 return
             o = self.owners[key]
             o.selection_generation += 1
@@ -1139,12 +1144,31 @@ class Daemon:
 
         tid = o.current
         sid = o.tabs.get(tid)
-        if not tid or not sid or tid in self.crashed_tabs or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key:
+        if not tid or not sid or self.tab_owner.get(tid) != key or self.session_owner.get(sid) != key:
             return {"error": "not_attached"}
         cdp = self.cdp
         if not cdp or not cdp.ws:
             return {"error": "cdp_disconnected"}
         ws, url, generation = cdp.ws, cdp.url, o.selection_generation
+        if tid in self.crashed_tabs:
+            crash = self.unowned_crashes.get(tid)
+            if crash is None:
+                return {"error": "not_attached"}
+            try:
+                result = await asyncio.wait_for(cdp.send_raw("Runtime.evaluate", {
+                    "expression": "document.readyState", "returnByValue": True,
+                    "throwOnSideEffect": True,
+                }, session_id=sid), timeout=2)
+            except Exception:
+                return {"error": "not_attached"}
+            if (result.get("exceptionDetails") or result.get("result", {}).get("value") != "complete"
+                    or self.unowned_crashes.get(tid) is not crash or self.cdp is not cdp or cdp.ws is not ws
+                    or cdp.url != url or self.owners.get(key) is not o or o.selection_generation != generation
+                    or o.current != tid or o.tabs.get(tid) != sid or self.tab_owner.get(tid) != key
+                    or self.session_owner.get(sid) != key):
+                return {"error": "not_attached"}
+            self.crashed_tabs.discard(tid)
+            self.unowned_crashes.pop(tid, None)
         identity = browser_identity(url)
         if identity is None:
             return {"error": "browser_identity_unavailable"}

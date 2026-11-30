@@ -137,6 +137,67 @@ def test_crashed_selection_rejected_until_load_and_other_owner_unaffected(monkey
     asyncio.run(run())
 
 
+def test_unowned_crash_reloaded_before_attach_recovers_safely(monkeypatch):
+    monkeypatch.setenv("BU_VIEWER_SELECTION", "1")
+    d = daemon.Daemon()
+
+    class RecoveryCDP(CDP):
+        ready = False
+
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.attachToTarget":
+                return {"sessionId": "s1"}
+            if method == "Runtime.evaluate":
+                if not self.ready:
+                    raise RuntimeError("target crashed")
+                return {"result": {"type": "string", "value": "complete"}}
+            if method == "Target.getTargetInfo":
+                return await super().send_raw(method, params, session_id)
+            return {}
+
+    d.cdp = RecoveryCDP()
+    monkeypatch.setattr(d, "_save", lambda: None)
+    async def run():
+        d._record_event("Target.targetCrashed", {"targetId": "t1"})
+        d._record_event("Page.loadEventFired", {}, "unowned-session")
+        o = d.owner("alice")
+        d._own("alice", "t1")
+        await d._session("alice", o, "t1")
+        assert await d.handle({"meta": "viewer_selection", "owner": "alice"}) == {"error": "not_attached"}
+        d.cdp.ready = True
+        assert (await d.handle({"meta": "viewer_selection", "owner": "alice"}))["target_id"] == "t1"
+        assert await d.handle({"meta": "viewer_selection", "owner": "bob"}) == {"error": "owner_required_or_unknown"}
+    asyncio.run(run())
+
+
+def test_second_crash_during_unowned_recovery_probe_is_rejected(monkeypatch):
+    monkeypatch.setenv("BU_VIEWER_SELECTION", "1")
+    d = daemon.Daemon()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Delayed(CDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Runtime.evaluate":
+                started.set()
+                await release.wait()
+                return {"result": {"value": "complete"}}
+            return await super().send_raw(method, params, session_id)
+
+    d.cdp = Delayed()
+    async def run():
+        d._record_event("Target.targetCrashed", {"targetId": "t1"})
+        o = d.owner("alice")
+        o.current, o.tabs["t1"] = "t1", "s1"
+        d.tab_owner["t1"], d.session_owner["s1"] = "alice", "alice"
+        task = asyncio.create_task(d.handle({"meta": "viewer_selection", "owner": "alice"}))
+        await started.wait()
+        d._record_event("Target.targetCrashed", {"targetId": "t1"})
+        release.set()
+        assert await task == {"error": "not_attached"}
+        assert await d.handle({"meta": "viewer_selection", "owner": "alice"}) == {"error": "not_attached"}
+    asyncio.run(run())
+
+
 def test_crash_during_selection_rejects_inflight_result(monkeypatch):
     async def run():
         d, _ = setup_bound(monkeypatch)
