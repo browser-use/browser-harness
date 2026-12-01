@@ -30,3 +30,9 @@ jobs:
       - run: uv venv --python 3.12
       - run: uv pip install -e ".[mcp]" pytest==9.2.0
       - run: uv run --no-sync pytest tests/unit -q -rs
+        if: runner.os != 'Windows'
+      # tests/unit is not Windows-clean yet (POSIX-only tests in test_admin.py fail or abort the run): Windows runs
+      # the files that are, so their Windows-only tests (the console probe) gate every PR.
+      - run: uv run --no-sync pytest tests/unit/test_telemetry.py -q -rs
+        if: runner.os == 'Windows'
+
