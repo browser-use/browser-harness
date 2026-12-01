@@ -138,16 +138,24 @@ def test_detached_sender_gets_no_console_window_on_windows(monkeypatch, platform
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows consoles")
 def test_detached_sender_spawned_on_windows_has_no_visible_window(tmp_path):
-    """On a real Windows: a process spawned as post_detached spawns it asks Windows for its console window."""
+    """On a real Windows, from a parent with no console (an MCP host, pythonw): a process spawned with post_detached's
+    flags asks Windows for its console window. With start_new_session alone it gets a new, visible one."""
     probe = (
         "import ctypes, sys\n"
         "hwnd = ctypes.windll.kernel32.GetConsoleWindow()\n"
         "visible = bool(hwnd) and bool(ctypes.windll.user32.IsWindowVisible(hwnd))\n"
         "open(sys.argv[1], 'w').write(f'{int(bool(hwnd))} {int(visible)}')\n"
     )
+    parent = (
+        "import json, subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL,\n"
+        "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **json.loads(sys.argv[3]))\n"
+    )
     out = tmp_path / "console.txt"
-    REAL_POPEN([sys.executable, "-c", probe, str(out)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-               stderr=subprocess.DEVNULL, **telemetry._detach_kwargs())
+    DETACHED_PROCESS = 0x00000008  # the parent: no console at all, like a GUI host
+    REAL_POPEN([sys.executable, "-c", parent, probe, str(out), json.dumps(telemetry._detach_kwargs())],
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+               creationflags=DETACHED_PROCESS)
     deadline = time.monotonic() + 30
     while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
         time.sleep(0.05)
