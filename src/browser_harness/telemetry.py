@@ -40,6 +40,11 @@ FORBIDDEN_KEYS = (
     "url",
     "uri",
 )
+# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+SECRETS = re.compile(
+    r"(bu_|bucdp_)[A-Za-z0-9_-]{43,}|(whsec_)[A-Za-z0-9+/=_-]{32,}"
+    r"|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+)
 
 
 # Set by set_sink(): an embedding CLI (browser-use) that sends harness events
@@ -213,11 +218,22 @@ except Exception:
 """
 
 
+def scrub_secrets(value):
+    """value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+    if isinstance(value, str):
+        return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + "***", value)
+    if isinstance(value, dict):
+        return {k: scrub_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_secrets(v) for v in value]
+    return value
+
+
 def _send_detached(payload: dict) -> None:
     """Hand the event to a detached helper process so the CLI never blocks
     (or to the set_sink() send, when an embedding CLI registered one)."""
     if "send" in _sink:
-        _sink["send"](payload)
+        _sink["send"](scrub_secrets(payload))
         return
     post_detached(payload, os.environ.get("BH_POSTHOG_HOST", POSTHOG_HOST))
 
@@ -229,7 +245,7 @@ def post_detached(payload: dict, host: str) -> None:
     job = {
         "url": f"{host}/i/v0/e/",
         "timeout": float(os.environ.get("BH_TELEMETRY_TIMEOUT", "5")),
-        "payload": payload,
+        "payload": scrub_secrets(payload),
     }
     process = subprocess.Popen(
         [sys.executable, "-c", _DETACHED_SENDER_SOURCE],

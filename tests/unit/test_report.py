@@ -366,6 +366,28 @@ def test_detached_sender_posts_to_the_library_host(monkeypatch):
     assert jobs[0]["payload"]["api_key"] == report.LIBRARY_POSTHOG_KEY
 
 
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_never_leave_by_the_detached_sender_or_the_sink(monkeypatch):
+    monkeypatch.setattr(telemetry, "post_detached", REAL_POST_DETACHED)  # Popen faked: no process, no network
+    body = "kR7_-" * 8 + "Qw2"
+    secrets = {
+        f"bu_{body}": "bu_***",
+        f"bu_eu_{body}_kR7_-k": "bu_***",
+        f"bucdp_{body}": "bucdp_***",
+        f"whsec_{body}": "whsec_***",
+        f"eyJ{body}.eyJ{body}.{body}": "eyJ***",
+    }
+    texts = [f"key%3D{secret} rejected" for secret in secrets]
+    via_sink = []
+    with patch.object(telemetry.subprocess, "Popen") as popen:
+        report._send("library_feedback", {"message": texts[0], "nested": {"list": texts[1:]}})
+        telemetry.set_sink(via_sink.append, enabled=lambda: True)
+        telemetry.capture_cli_event(action="error", command="exec", error_message=" ".join(texts))
+    for sent in (popen.return_value.stdin.write.call_args.args[0].decode(), json.dumps(via_sink)):
+        assert body not in sent
+        assert all(f"key%3D{masked} rejected" in sent for masked in secrets.values())
+    assert report.scrub("x" * 280 + texts[3], 300) == "x" * 280 + "key%3Dwhsec_*** reje"  # masked before the cut
+
+
 def test_library_events_name_the_embedding_client(sent, monkeypatch):
     """browser-use's CLI and --cli-mcp star-import these helpers: their events say so instead of passing as harness ones."""
     monkeypatch.setenv("BH_CLIENT", "browser-use-mcp")
