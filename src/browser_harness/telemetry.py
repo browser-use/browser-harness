@@ -42,7 +42,7 @@ FORBIDDEN_KEYS = (
 )
 # Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
 SECRETS = re.compile(
-    r"(bu_|bucdp_)[A-Za-z0-9_-]{43,}|(whsec_)[A-Za-z0-9+/=_-]{32,}"
+    r"(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}"
     r"|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
 )
 
