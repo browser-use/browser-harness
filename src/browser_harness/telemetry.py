@@ -40,10 +40,10 @@ FORBIDDEN_KEYS = (
     "url",
     "uri",
 )
-# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+# The JWT form has a left boundary, because a long run of eyJ without it costs quadratic time.
 SECRETS = re.compile(
     r"(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}"
-    r"|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}))(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
 )
 
 
@@ -169,7 +169,7 @@ def _safe_properties(properties: dict | None) -> dict:
         elif isinstance(value, int | float):
             out[safe_key] = value
         else:
-            safe_value = str(value)
+            safe_value = scrub_secrets(str(value))
             if "://" in safe_value:
                 safe_value = "[redacted]"
             out[safe_key] = safe_value[:120]
@@ -219,11 +219,11 @@ except Exception:
 
 
 def scrub_secrets(value):
-    """value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+    """Replace each API key, CDP token, webhook secret and JWT in nested keys and strings with its prefix and '***'."""
     if isinstance(value, str):
         return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + "***", value)
     if isinstance(value, dict):
-        return {k: scrub_secrets(v) for k, v in value.items()}
+        return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [scrub_secrets(v) for v in value]
     return value
