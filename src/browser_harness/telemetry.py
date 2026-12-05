@@ -40,10 +40,10 @@ FORBIDDEN_KEYS = (
     "url",
     "uri",
 )
-# The JWT form has a left boundary, because a long run of eyJ without it costs quadratic time.
+# The first JWT part has an upper limit, because a long run of eyJ without it costs quadratic time.
 SECRETS = re.compile(
     r"(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}"
-    r"|(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}))(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|(eyJ)[A-Za-z0-9_-]{8,1024}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
 )
 
 
