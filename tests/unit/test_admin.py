@@ -1783,6 +1783,23 @@ def test_cold_start_launches_browser_when_the_daemon_exits_before_connecting(mon
     assert launches == [1], "the browser must be launched exactly once after the daemon dies on a cold start"
 
 
+def test_launch_wait_waits_for_the_toggle_profile_not_another_running_browser(monkeypatch, tmp_path):
+    """#894: Brave (no toggle) is running; the launched Chrome profile must come up before retrying."""
+    from browser_harness import daemon
+
+    chrome = tmp_path / "chrome"
+    monkeypatch.setattr(admin, "_launch_browser", lambda: (None, chrome))
+    monkeypatch.setattr(daemon, "remote_debugging_toggle_profiles", lambda: [chrome])
+    monkeypatch.setattr(daemon, "supported_browser_running", lambda: True)  # Brave
+    monkeypatch.setattr(daemon.platform, "system", lambda: "Darwin")
+    polls = []
+    monkeypatch.setattr(daemon, "browser_running_for_profile", lambda profile: profile == chrome and len(polls) >= 3)
+    monkeypatch.setattr(admin.time, "sleep", lambda seconds: polls.append(seconds))
+
+    assert admin._launch_and_wait_for_browser() == (None, chrome)
+    assert len(polls) == 3, "must keep waiting until the launched Chrome profile is live"
+
+
 # --- a dead daemon that is still a zombie (browser-use's reattach) ---
 
 def _dead_child_record(tmp_path):

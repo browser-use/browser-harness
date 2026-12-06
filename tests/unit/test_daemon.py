@@ -45,6 +45,61 @@ def test_safe_connection_label_removes_credentials_paths_and_queries(url, label)
     assert daemon._safe_connection_label(url) == label
 
 
+def _stale_toggle_profiles(monkeypatch, tmp_path, *, toggle_names, running_names):
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
+    profiles = {}
+    for name, port in (("chrome", 9222), ("brave", 9333)):
+        profile = tmp_path / name
+        profile.mkdir()
+        (profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/stale\n")
+        profiles[name] = profile
+    monkeypatch.setattr(daemon, "PROFILES", list(profiles.values()))
+    monkeypatch.setattr(daemon, "remote_debugging_toggle_profiles", lambda: [profiles[n] for n in toggle_names])
+    monkeypatch.setattr(
+        daemon, "browser_running_for_profile", lambda profile: profile in [profiles[n] for n in running_names]
+    )
+    monkeypatch.setattr(daemon, "supported_browser_running", lambda: True)
+    monkeypatch.setattr(daemon.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(daemon.time, "time", lambda: 100.0)
+    monkeypatch.setattr(
+        daemon.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("stale port")),
+    )
+
+
+class _Waited(Exception):
+    pass
+
+
+def test_get_ws_url_reports_closed_toggle_browser_while_another_browser_runs(monkeypatch, tmp_path):
+    # #894: Chrome (toggle on) is closed, Brave (no toggle) is running.
+    _stale_toggle_profiles(monkeypatch, tmp_path, toggle_names=["chrome"], running_names=["brave"])
+    monkeypatch.setattr(
+        daemon.time,
+        "sleep",
+        lambda _seconds: pytest.fail("closed toggle profile should trigger recovery immediately"),
+    )
+
+    with pytest.raises(RuntimeError, match="^chrome-not-running:"):
+        daemon.get_ws_url()
+
+
+def test_get_ws_url_keeps_waiting_while_another_toggle_browser_runs(monkeypatch, tmp_path):
+    # Brave also has the toggle and is running: launching Chrome would replace
+    # the browser the user is working in, so keep waiting instead.
+    _stale_toggle_profiles(monkeypatch, tmp_path, toggle_names=["chrome", "brave"], running_names=["brave"])
+
+    def waited(_seconds):
+        raise _Waited
+
+    monkeypatch.setattr(daemon.time, "sleep", waited)
+
+    with pytest.raises(_Waited):
+        daemon.get_ws_url()
+
+
 def test_remote_stop_retries_and_succeeds(monkeypatch):
     attempts = []
     monkeypatch.setattr(daemon, "REMOTE_ID", "browser-1")
