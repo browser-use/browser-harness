@@ -261,6 +261,20 @@ def supported_browser_running():
     return any(browser_running_for_profile(base) for base in PROFILES)
 
 
+def debuggable_browser_running():
+    """Is a browser that can serve the local connection running?
+
+    When toggle-enabled profiles are recorded (POSIX), only those count: another
+    Chromium-family browser without the toggle must not block recovery (#894),
+    and a running toggle-enabled browser must not be replaced by launching a
+    different one.
+    """
+    toggle_profiles = remote_debugging_toggle_profiles()
+    if toggle_profiles and platform.system() != "Windows":
+        return any(browser_running_for_profile(base) for base in toggle_profiles)
+    return supported_browser_running()
+
+
 def log(msg):
     open(LOG, "a", encoding="utf-8", errors="replace").write(f"{msg}\n")
 
@@ -390,16 +404,7 @@ def get_ws_url():
         # Closed browser leaves stale DevToolsActivePort files
         now = time.time()
         if now >= next_liveness_check:
-            toggle_profiles = remote_debugging_toggle_profiles()
-            if toggle_profiles and platform.system() != "Windows":
-                # Only browsers with the remote-debugging toggle can serve this
-                # connection. Another Chromium-family browser running without
-                # it must not block recovery (#894); a running toggle-enabled
-                # browser must not be replaced by launching a different one.
-                browser_running = any(browser_running_for_profile(base) for base in toggle_profiles)
-            else:
-                browser_running = supported_browser_running()
-            if not browser_running:
+            if not debuggable_browser_running():
                 raise RuntimeError(
                     "chrome-not-running: no supported Chromium-family browser is running -- start Chrome, then retry"
                 )

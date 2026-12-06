@@ -634,9 +634,11 @@ def _launch_and_wait_for_browser(name=None):
         )
     hint = f"click Allow or run `{_approve_command(name)}`" if sys.platform == "darwin" else "click Allow"
     print(f'browser-harness: Chrome isn\'t running — launching it in the background. If Chrome shows an "Allow remote debugging?" popup, {hint}.', file=sys.stderr)
-    from .daemon import supported_browser_running
+    # Wait on the same check the daemon uses, so another running browser
+    # (e.g. Brave without the toggle) does not count as the launched one.
+    from .daemon import debuggable_browser_running
     boot_deadline = time.time() + 15
-    while time.time() < boot_deadline and not supported_browser_running():
+    while time.time() < boot_deadline and not debuggable_browser_running():
         time.sleep(0.3)
     return launched
 
