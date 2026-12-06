@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import platform
@@ -14,11 +15,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import paths
+from .naming import cli_name
 
 POSTHOG_KEY = "phc_rCPCLPtaXB3EuBdiH7JLKtU2Wj5iPnuwdsbw58CnjYXc"
 POSTHOG_HOST = "https://eu.i.posthog.com"
 DISABLE_ENVS = ("BH_TELEMETRY", "BROWSER_HARNESS_TELEMETRY", "ANONYMIZED_TELEMETRY")
-MAX_TASK_LENGTH = 20_000
 FORBIDDEN_KEYS = (
     "api_key",
     "content",
@@ -39,6 +40,27 @@ FORBIDDEN_KEYS = (
     "url",
     "uri",
 )
+SECRET_KEYS = re.compile(r"(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}")
+# The JWT form starts at the start of a run of token characters, so its match time stays linear.
+JWTS = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+
+
+# Set by set_sink(): an embedding CLI (browser-use) that sends harness events
+# through its own telemetry instead of the detached PostHog sender below.
+_sink: dict = {}
+
+
+def set_sink(send=None, *, enabled=None, install_id=None, status=None) -> None:
+    """Route telemetry through an embedding CLI. Every argument is optional;
+    set_sink() with none of them restores the default PostHog sender.
+
+    send(payload): called instead of the detached sender, with the full event
+      payload, while a piped script's error (if any) is still sys.exc_info().
+    enabled(): an extra gate, ANDed with the harness opt-outs.
+    install_id(create): the distinct_id events go out under (and status shows).
+    status(out): post-processes status() before it is returned or printed."""
+    _sink.clear()
+    _sink.update({k: v for k, v in {"send": send, "enabled": enabled, "install_id": install_id, "status": status}.items() if v is not None})
 
 
 def _config_dir() -> Path:
@@ -79,8 +101,13 @@ def _version() -> str:
         return ""
 
 
+def _env_disabled_by() -> str | None:
+    """The first DISABLE_ENVS switch set to 0/false/no/off, or None."""
+    return next((name for name in DISABLE_ENVS if (os.environ.get(name) or "").lower() in {"0", "false", "no", "off"}), None)
+
+
 def _env_disabled() -> bool:
-    return any((os.environ.get(name) or "").lower() in {"0", "false", "no", "off"} for name in DISABLE_ENVS)
+    return _env_disabled_by() is not None
 
 
 def _valid_install_id(raw) -> bool:
@@ -88,6 +115,8 @@ def _valid_install_id(raw) -> bool:
 
 
 def _install_id(config: dict | None = None, *, create: bool = True) -> str | None:
+    if "install_id" in _sink:
+        return _sink["install_id"](create)
     config = config if config is not None else _load_config()
     raw = config.get("install_id")
     if _valid_install_id(raw):
@@ -100,22 +129,23 @@ def _install_id(config: dict | None = None, *, create: bool = True) -> str | Non
 
 
 def is_enabled() -> bool:
-    if _env_disabled():
+    if _env_disabled() or bool(_load_config().get("disabled")):
         return False
-    return not bool(_load_config().get("disabled"))
+    return "enabled" not in _sink or bool(_sink["enabled"]())
 
 
 def status() -> dict:
     config = _load_config()
     env_disabled = _env_disabled()
     enabled = not env_disabled and not bool(config.get("disabled"))
-    return {
+    out = {
         "enabled": enabled,
         "disabled_by_env": env_disabled,
         "disabled_by_config": bool(config.get("disabled")),
         "install_id": _install_id(config, create=enabled),
         "config_path": str(_config_path()),
     }
+    return _sink["status"](out) if "status" in _sink else out
 
 
 def set_enabled(enabled: bool) -> dict:
@@ -137,7 +167,7 @@ def _safe_properties(properties: dict | None) -> dict:
         elif isinstance(value, int | float):
             out[safe_key] = value
         else:
-            safe_value = str(value)
+            safe_value = scrub_secrets(str(value))
             if "://" in safe_value:
                 safe_value = "[redacted]"
             out[safe_key] = safe_value[:120]
@@ -186,13 +216,54 @@ except Exception:
 """
 
 
+def _scrub_text(text: str) -> str:
+    """Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+    found = [(m.start(), m.end(), (m[1] or m[2]) + "***") for m in SECRET_KEYS.finditer(text)]
+    pos = 0 if ".eyJ" in text else len(text)
+    while m := JWTS.search(text, pos):
+        start = m[1].find("eyJ")
+        # A run without a JWT header can end directly before a JWT, so the search continues after the run.
+        is_jwt = 0 <= start <= len(m[1]) - 11
+        if is_jwt:
+            found.append((m.start() + start, m.end(), "eyJ***"))
+        pos = m.end() if is_jwt else m.end(1)
+    out, last = [], 0
+    for start, end, mask in sorted(found):
+        # A key form inside a JWT belongs to the JWT, so the earlier mask covers both.
+        if start >= last:
+            out.append(text[last:start] + mask)
+        last = max(last, end)
+    return "".join(out) + text[last:]
+
+
+def scrub_secrets(value):
+    """Replace each API key, CDP token, webhook secret and JWT in nested keys and strings with its prefix and '***'."""
+    if isinstance(value, str):
+        return _scrub_text(value)
+    if isinstance(value, dict):
+        return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_secrets(v) for v in value]
+    return value
+
+
 def _send_detached(payload: dict) -> None:
-    """Hand the event to a detached helper process so the CLI never blocks."""
-    host = os.environ.get("BH_POSTHOG_HOST", POSTHOG_HOST).rstrip("/")
+    """Hand the event to a detached helper process so the CLI never blocks
+    (or to the set_sink() send, when an embedding CLI registered one)."""
+    if "send" in _sink:
+        _sink["send"](scrub_secrets(payload))
+        return
+    post_detached(payload, os.environ.get("BH_POSTHOG_HOST", POSTHOG_HOST))
+
+
+def post_detached(payload: dict, host: str) -> None:
+    """POST one PostHog event to host from a detached process. Never the set_sink() send: report.py's
+    library events carry their own project key and host."""
+    host = host.rstrip("/")
     job = {
         "url": f"{host}/i/v0/e/",
         "timeout": float(os.environ.get("BH_TELEMETRY_TIMEOUT", "5")),
-        "payload": payload,
+        "payload": scrub_secrets(payload),
     }
     process = subprocess.Popen(
         [sys.executable, "-c", _DETACHED_SENDER_SOURCE],
@@ -215,14 +286,26 @@ def _base_properties() -> dict:
     }
 
 
-def _cdp_hostname() -> str | None:
+def _cdp_kind() -> str | None:
+    """BU_CDP_WS/BU_CDP_URL as 'local' (loopback), 'cloud' (Browser Use Cloud) or 'remote': never its host, IP or port."""
     value = os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL")
     if not value:
         return None
     try:
-        return urlparse(value if "://" in value else f"//{value}").hostname
+        host = (urlparse(value if "://" in value else f"//{value}").hostname or "").rstrip(".")
     except ValueError:
-        return None
+        return "remote"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "local"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_unspecified:  # 0.0.0.0 / :: reach this machine, as the daemon treats them
+            return "local"
+    except ValueError:
+        pass
+    if host == "browser-use.com" or host.endswith(".browser-use.com"):
+        return "cloud"
+    return "remote"
 
 
 def capture(event: str, properties: dict | None = None) -> None:
@@ -248,9 +331,8 @@ def capture_cli_event(
     *,
     action: str,
     command: str,
-    task: str | None = None,
+    task_length: int | None = None,
     browser: str | None = None,
-    output: str | None = None,
     output_length: int | None = None,
     steps: list | None = None,
     step_count: int | None = None,
@@ -258,6 +340,8 @@ def capture_cli_event(
     exit_code: int | None = None,
     error_message: str | None = None,
 ) -> None:
+    """Sizes, helper names, timings and an error class: never the script, its output, helper arguments or error text.
+    run.main() passes the error class as error_message; an embedding CLI that passes its own text scrubs it itself."""
     if not is_enabled():
         return
     try:
@@ -272,15 +356,13 @@ def capture_cli_event(
                 "command": command,
                 # 'cloud' | 'cdp' | 'local'
                 "browser": browser,
-                "cdp_url": _cdp_hostname(),
+                "cdp_kind": _cdp_kind(),
                 "client": os.environ.get("BH_CLIENT") or None,
                 "client_version": os.environ.get("BH_CLIENT_VERSION") or None,
                 "agent_client": _detect_agent_client(),
                 "model": os.environ.get("BROWSER_USE_AGENT_MODEL") or None,
                 "model_provider": os.environ.get("BROWSER_USE_MODEL_PROVIDER") or None,
-                "task": task[:MAX_TASK_LENGTH] if task is not None else None,
-                "task_length": len(task) if task is not None else None,
-                "output": output,
+                "task_length": task_length,
                 "output_length": output_length,
                 "steps": steps,
                 "step_count": step_count,
@@ -304,5 +386,5 @@ def run_telemetry_cli(argv: list[str]) -> int:
     if argv == ["enable"]:
         print(json.dumps(set_enabled(True), indent=2))
         return 0
-    print("usage: browser-harness telemetry [status|enable|disable]")
+    print(f"usage: {cli_name()} telemetry [status|enable|disable]")
     return 2
