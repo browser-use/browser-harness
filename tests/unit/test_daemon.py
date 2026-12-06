@@ -69,6 +69,35 @@ def test_get_ws_url_checks_stale_toggle_profile_when_another_toggle_profile_is_r
         daemon.get_ws_url()
 
 
+def test_get_ws_url_checks_the_launch_profile_when_every_toggle_profile_has_a_stale_port(monkeypatch, tmp_path):
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
+    closed_profile = tmp_path / "chrome"
+    other_profile = tmp_path / "brave"
+    for profile, port in ((closed_profile, 9222), (other_profile, 9333)):
+        profile.mkdir()
+        (profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/stale\n")
+    monkeypatch.setattr(daemon, "PROFILES", [closed_profile, other_profile])
+    monkeypatch.setattr(daemon, "remote_debugging_toggle_profiles", lambda: [closed_profile, other_profile])
+    monkeypatch.setattr(daemon, "browser_running_for_profile", lambda profile: profile == other_profile)
+    monkeypatch.setattr(daemon, "supported_browser_running", lambda: True)
+    monkeypatch.setattr(daemon.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(daemon.time, "time", lambda: 100.0)
+    monkeypatch.setattr(
+        daemon.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("stale port")),
+    )
+    monkeypatch.setattr(
+        daemon.time,
+        "sleep",
+        lambda _seconds: pytest.fail("closed launch profile should trigger recovery immediately"),
+    )
+
+    with pytest.raises(RuntimeError, match="^chrome-not-running:"):
+        daemon.get_ws_url()
+
+
 def test_remote_stop_retries_and_succeeds(monkeypatch):
     attempts = []
     monkeypatch.setattr(daemon, "REMOTE_ID", "browser-1")
