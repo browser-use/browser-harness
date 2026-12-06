@@ -40,6 +40,9 @@ FORBIDDEN_KEYS = (
     "url",
     "uri",
 )
+SECRET_KEYS = re.compile(r"(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}")
+# The JWT form starts at the start of a run of token characters, so its match time stays linear.
+JWTS = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 
 
 # Set by set_sink(): an embedding CLI (browser-use) that sends harness events
@@ -164,7 +167,7 @@ def _safe_properties(properties: dict | None) -> dict:
         elif isinstance(value, int | float):
             out[safe_key] = value
         else:
-            safe_value = str(value)
+            safe_value = scrub_secrets(str(value))
             if "://" in safe_value:
                 safe_value = "[redacted]"
             out[safe_key] = safe_value[:120]
@@ -213,11 +216,38 @@ except Exception:
 """
 
 
+def _scrub_text(text: str) -> str:
+    """Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+    # The keys go first, because a key can stand inside the run that starts a JWT match.
+    text = SECRET_KEYS.sub(lambda m: (m[1] or m[2]) + "***", text)
+    out, last, pos = [], 0, 0
+    while text.find(".eyJ", pos) != -1 and (m := JWTS.search(text, pos)):
+        start = m[1].find("eyJ")
+        # A run without a JWT header can end directly before a JWT, so the search continues after the run.
+        if not 0 <= start <= len(m[1]) - 11:
+            pos = m.end(1)
+            continue
+        out.append(text[last : m.start() + start] + "eyJ***")
+        last = pos = m.end()
+    return "".join(out) + text[last:]
+
+
+def scrub_secrets(value):
+    """Replace each API key, CDP token, webhook secret and JWT in nested keys and strings with its prefix and '***'."""
+    if isinstance(value, str):
+        return _scrub_text(value)
+    if isinstance(value, dict):
+        return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_secrets(v) for v in value]
+    return value
+
+
 def _send_detached(payload: dict) -> None:
     """Hand the event to a detached helper process so the CLI never blocks
     (or to the set_sink() send, when an embedding CLI registered one)."""
     if "send" in _sink:
-        _sink["send"](payload)
+        _sink["send"](scrub_secrets(payload))
         return
     post_detached(payload, os.environ.get("BH_POSTHOG_HOST", POSTHOG_HOST))
 
@@ -229,7 +259,7 @@ def post_detached(payload: dict, host: str) -> None:
     job = {
         "url": f"{host}/i/v0/e/",
         "timeout": float(os.environ.get("BH_TELEMETRY_TIMEOUT", "5")),
-        "payload": payload,
+        "payload": scrub_secrets(payload),
     }
     process = subprocess.Popen(
         [sys.executable, "-c", _DETACHED_SENDER_SOURCE],
