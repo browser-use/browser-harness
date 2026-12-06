@@ -221,7 +221,7 @@ def _scrub_text(text: str) -> str:
     # The keys go first, because a key can stand inside the run that starts a JWT match.
     text = SECRET_KEYS.sub(lambda m: (m[1] or m[2]) + "***", text)
     out, last, pos = [], 0, 0
-    while ".eyJ" in text and (m := JWTS.search(text, pos)):
+    while text.find(".eyJ", pos) != -1 and (m := JWTS.search(text, pos)):
         start = m[1].find("eyJ")
         # A run without a JWT header can end directly before a JWT, so the search continues after the run.
         if not 0 <= start <= len(m[1]) - 11:
