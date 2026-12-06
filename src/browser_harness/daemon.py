@@ -320,10 +320,11 @@ def get_ws_url():
         if now >= next_liveness_check:
             toggle_profiles = remote_debugging_toggle_profiles()
             if toggle_profiles and platform.system() != "Windows":
-                # Recovery launches the first toggle-enabled profile
-                # (admin._launch_browser), so judge liveness by that profile:
-                # another running browser cannot stand in for it.
-                browser_running = browser_running_for_profile(toggle_profiles[0])
+                # Only browsers with the remote-debugging toggle can serve this
+                # connection. Another Chromium-family browser running without
+                # it must not block recovery (#894); a running toggle-enabled
+                # browser must not be replaced by launching a different one.
+                browser_running = any(browser_running_for_profile(base) for base in toggle_profiles)
             else:
                 browser_running = supported_browser_running()
             if not browser_running:
