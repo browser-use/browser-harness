@@ -134,7 +134,7 @@ def scrub(text, limit: int) -> str:
     <user>; emails as <email>; runs of 6+ digits as <number>; js() expressions as <code>; then cut to limit."""
     if text is None:
         return ""
-    out = str(text)[: 64 * limit + 64]  # what is cut here ends far past what is sent
+    out = telemetry.scrub_secrets(str(text))[: 64 * limit + 64]  # what is cut here ends far past what is sent
     for value in sorted(
         {v for k, v in os.environ.items() if ENV_SECRET.search(k) and len(v) >= 12 and k not in ("PWD", "OLDPWD")},
         key=len,
