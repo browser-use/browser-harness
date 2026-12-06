@@ -152,7 +152,7 @@ def scrub(text, limit: int) -> str:
     out = AUTHORIZATION.sub(lambda m: m[1] + "<credential>", out)
     out = COOKIE.sub(lambda m: m[1] + "<credential>", out)
     out = ASSIGNED.sub(lambda m: m[1] + m[2] + "<credential>", out)
-    out = NUMBER.sub("<number>", EMAIL.sub("<email>", telemetry.scrub_secrets(KEYS.sub("<credential>", out))))
+    out = NUMBER.sub("<number>", EMAIL.sub("<email>", KEYS.sub("<credential>", out)))
     return out.strip()[:limit]
 
 
