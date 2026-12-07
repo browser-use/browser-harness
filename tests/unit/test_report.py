@@ -389,6 +389,7 @@ def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_never_leave_by_the_detache
         assert all(f"key%3D{masked} rejected" in sent for masked in secrets.values())
     assert report.scrub("x" * 280 + texts[3], 300) == "x" * 280 + "key%3Dwhsec_*** reje"
     assert telemetry._safe_properties({"task": "x" * 85 + texts[0]})["task"] == "x" * 85 + "key%3Dbu_*** rejected"
+    assert report.scrub("9" * 19230 + " " + texts[0], 300) == "<number> key%3Dbu_*** rejected"
 
 
 def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
@@ -407,6 +408,7 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
     assert telemetry.scrub_secrets("eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa") == "eyJ***"
     key_then_jwt = "key%3Dbu_" + "a" * 43 + ".eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa"
     assert telemetry.scrub_secrets(key_then_jwt) == "key%3Dbu_***.eyJ***"
+    assert telemetry.scrub_secrets("eyJhbGcibu_" + "a" * 33 + ".eyJaaaaaaaa.aaaaaaaa") == "eyJ***"
     start = time.perf_counter()
     telemetry.scrub_secrets("eyJ" * 100_000)
     assert time.perf_counter() - start < 1
