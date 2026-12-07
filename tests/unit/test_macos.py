@@ -107,6 +107,7 @@ def test_mac_approve_cli_treats_ready_as_success(monkeypatch, capsys):
 def test_mac_approve_maps_pending_accessibility_consent_to_guidance(monkeypatch):
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     _no_ready_daemon(monkeypatch)
+    monkeypatch.setattr(macos, "_accessibility_trusted", lambda: None)
     _enable_chrome_toggle(monkeypatch)
     monkeypatch.setattr(
         macos.subprocess,
@@ -120,6 +121,26 @@ def test_mac_approve_maps_pending_accessibility_consent_to_guidance(monkeypatch)
 
     assert status == "accessibility-required"
     assert "Accessibility" in detail
+
+
+def test_mac_approve_reports_a_slow_search_as_timeout_when_trusted(monkeypatch):
+    """#1098: Edge's UI walk outlasted 5 s and was reported as accessibility-required to a trusted process."""
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    _no_ready_daemon(monkeypatch)
+    _enable_chrome_toggle(monkeypatch)
+    timeouts = []
+
+    def slow_osascript(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        raise macos.subprocess.TimeoutExpired(["osascript"], timeout)
+
+    monkeypatch.setattr(macos.subprocess, "run", slow_osascript)
+
+    status, detail = macos.approve_remote_debugging()
+
+    assert status == "timeout"
+    assert "Accessibility" not in detail
+    assert timeouts == [30]
 
 
 def test_mac_approve_is_unavailable_off_macos(monkeypatch):

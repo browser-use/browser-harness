@@ -143,8 +143,12 @@ def approve_remote_debugging() -> tuple[str, str | None]:
             "chrome://inspect/#remote-debugging, then run `browser-harness mac-approve` again",
         )
 
-    if _accessibility_trusted() is False:
+    trusted = _accessibility_trusted()
+    if trusted is False:
         return "accessibility-required", _ACCESSIBILITY_DETAIL
+    # Trusted: no consent prompt can block, so a slow run is a slow UI walk (Edge with many tabs needs >5 s).
+    # Unknown: a hang may be macOS's consent prompt, so keep it short.
+    timeout = 30 if trusted else 5
 
     try:
         completed = subprocess.run(
@@ -152,11 +156,17 @@ def approve_remote_debugging() -> tuple[str, str | None]:
             input=_APPLESCRIPT,
             text=True,
             capture_output=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return "accessibility-required", _ACCESSIBILITY_DETAIL
+        if not trusted:
+            return "accessibility-required", _ACCESSIBILITY_DETAIL
+        return (
+            "timeout",
+            f"the Allow sheet search took over {timeout} s; run `browser-harness mac-approve` again "
+            "while the prompt is showing",
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         return "error", str(exc)
 
