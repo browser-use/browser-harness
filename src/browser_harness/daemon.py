@@ -1012,20 +1012,24 @@ class Daemon:
             pass
 
     async def _enable_default_domains(self, session_id):
-        """Enable Page/DOM/Runtime/Network on a CDP session, in parallel, each bounded.
+        """Enable Page/DOM/Network on a CDP session, in parallel, each bounded.
 
         Each fresh session starts with all domains disabled; without Network,
         wait_for_network_idle() silently sees no events. Auto-attach makes Chrome
         report each out-of-process iframe of the tab as Target.attachedToTarget on
         this session, so wait_for_network_idle() can stop waiting for requests that
-        finish on the iframe's target. The children are not paused and get no domains enabled."""
+        finish on the iframe's target. The children are not paused and get no domains enabled.
+
+        Runtime is deliberately NOT enabled: Runtime.enable is visible to page
+        scripts (a runtimeEnableLeak on bot detectors), and nothing here reads
+        Runtime events — Runtime.evaluate / Runtime.callFunctionOn work without it."""
         async def send(method, params=None):
             try:
                 await asyncio.wait_for(self.cdp.send_raw(method, params, session_id=session_id), timeout=4)
             except Exception as e:
                 log(f"{method} on {session_id}: {e}")
         await asyncio.gather(
-            *(send(f"{d}.enable") for d in ("Page", "DOM", "Runtime", "Network")),
+            *(send(f"{d}.enable") for d in ("Page", "DOM", "Network")),
             send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True}),
         )
 
