@@ -160,12 +160,17 @@ def approve_remote_debugging() -> tuple[str, str | None]:
             check=False,
         )
     except subprocess.TimeoutExpired:
+        # The user may have accepted the sheet while AppleScript was looking.
+        if daemon_browser_ready():
+            return "ready", None
         if not trusted:
             return "accessibility-required", _ACCESSIBILITY_DETAIL
+        # Accessibility is granted, but osascript also needs Automation consent for System Events, which
+        # AXIsProcessTrusted() cannot see: a pending prompt for it looks the same as a slow search.
         return (
             "timeout",
-            f"the Allow sheet search took over {timeout} s; run `browser-harness mac-approve` again "
-            "while the prompt is showing",
+            f"the Allow sheet search took over {timeout} s; if macOS asked to let this app control "
+            '"System Events", allow it, then run `browser-harness mac-approve` again while the prompt is showing',
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return "error", str(exc)

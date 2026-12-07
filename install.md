@@ -72,9 +72,10 @@ Chrome setup step; it is not exposed to the harness until CDP is available.
 The helper requires Accessibility permission for the app launching the CLI
 (for example Terminal, iTerm, Codex, or an IDE) in System Settings. It checks
 that first and returns `accessibility-required` at once instead of waiting on
-macOS's consent prompt. If the search for the sheet takes too long (Edge with
-many tabs can need more than 5 s), it returns `timeout`; run it again while the
-prompt is showing. It matches the sheet in any Chromium-family browser
+macOS's consent prompt. When Accessibility is granted, the search for the sheet
+gets 30 s (Edge with many tabs can need more than 5 s) and returns `timeout` if
+it runs out; allow any macOS prompt to control "System Events", then run it
+again while the Allow sheet is showing. It matches the sheet in any Chromium-family browser
 (Chrome, Canary, Beta, Dev, Chromium, Brave, Edge), including Chrome 153+ where
 the sheet carries its title in a heading instead of a name.
 
