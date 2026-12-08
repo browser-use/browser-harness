@@ -26,6 +26,7 @@ def test_mac_approve_requires_the_persistent_chrome_checkbox(monkeypatch):
     _no_ready_daemon(monkeypatch)
     monkeypatch.setattr(macos, "_google_chrome_root", lambda: Path("/tmp/Google Chrome"))
     monkeypatch.setattr(macos, "remote_debugging_toggle_profiles", lambda: [])
+    monkeypatch.setattr(macos, "unreadable_note", lambda: "")  # this machine's Chrome profile may be unreadable
 
     status, detail = macos.approve_remote_debugging()
 

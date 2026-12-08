@@ -368,6 +368,38 @@ def scrub_event(method, params):
 
 
 COMMON_DEVTOOLS_PORTS = (9222, 9223)
+# Chromium-family process names as lsof prints them (macOS app names, Linux binaries).
+_BROWSER_PROCESS = re.compile(r"(?i)^(google chrome|chrom|microsoft edge|msedge|brave|helium|comet|arc$|dia$)")
+
+
+def browser_listening_ports():
+    """Loopback TCP ports Chromium-family browsers listen on, per lsof.
+
+    Finds Chrome's DevTools port when DevToolsActivePort is missing or unreadable
+    (macOS refuses other apps' data even to an unsandboxed shell). Empty when
+    lsof is unavailable."""
+    if platform.system() == "Windows":
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(["lsof", "-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN", "-Fcn"],
+                             capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ports, browser = [], False
+    for line in out.splitlines():
+        if line.startswith("c"):
+            browser = bool(_BROWSER_PROCESS.match(line[1:]))
+        elif line.startswith("n") and browser:
+            host, _, port = line[1:].rpartition(":")
+            if host in ("127.0.0.1", "[::1]", "localhost", "*") and port.isdigit():
+                ports.append(int(port))
+    return list(dict.fromkeys(ports))
+
+
+def devtools_probe_ports():
+    """Ports to try for a DevTools endpoint when no DevToolsActivePort names one."""
+    return list(dict.fromkeys([*browser_listening_ports(), *COMMON_DEVTOOLS_PORTS]))
 
 
 def unreadable_profile_files():
@@ -621,7 +653,8 @@ def get_ws_url():
             break
         time.sleep(0.2)
     listening = []  # ports that answer HTTP but hide /json/version (Chrome 147+ approval mode)
-    for probe_port in COMMON_DEVTOOLS_PORTS:
+    probe_ports = devtools_probe_ports()
+    for probe_port in probe_ports:
         try:
             with urllib.request.urlopen(cdp_path(f"http://127.0.0.1:{probe_port}", "/json/version"), timeout=1) as r:
                 return json.loads(r.read())["webSocketDebuggerUrl"]
@@ -636,7 +669,7 @@ def get_ws_url():
             found = (f"Chrome DevTools is listening on 127.0.0.1:{listening[0]}, but its WebSocket path is only in "
                      f"DevToolsActivePort -- set BU_CDP_WS=ws://127.0.0.1:{listening[0]}<second line of DevToolsActivePort>")
         else:
-            ports = "/".join(str(p) for p in COMMON_DEVTOOLS_PORTS)
+            ports = "/".join(str(p) for p in probe_ports)
             found = f"no DevTools endpoint answered on 127.0.0.1:{ports} -- set BU_CDP_WS (or BU_CDP_URL) to Chrome's endpoint"
         raise RuntimeError(f"{note} -- {found}, or let this process read the Chrome profile")
     if remote_debugging_user_enabled() is False:

@@ -10,6 +10,8 @@ import pytest
 
 from browser_harness import daemon
 
+_real_browser_listening_ports = daemon.browser_listening_ports
+
 
 def test_publish_own_pid_never_truncates_parent_record(tmp_path, monkeypatch):
     pid_file = tmp_path / "daemon.pid"
@@ -2098,6 +2100,61 @@ def test_unreadable_profile_with_approval_mode_port_says_which_ws_to_set(locked_
             daemon.get_ws_url()
     finally:
         server.shutdown()
+
+
+@needs_posix_perms
+def test_unreadable_profile_connects_through_the_port_lsof_finds(locked_profile, monkeypatch):
+    """DevToolsActivePort refused (macOS TCC), Chrome on a non-common port: lsof's port answers /json/version."""
+    import http.server, threading
+
+    class Version(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/abc"}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Version)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(daemon, "COMMON_DEVTOOLS_PORTS", (_free_port(),))
+    monkeypatch.setattr(daemon, "browser_listening_ports", lambda: [port])
+    monkeypatch.setattr(daemon, "NO_TOGGLE_GRACE", 0)
+    monkeypatch.setattr(daemon, "TOGGLE_BOOT_GRACE", 0)
+    try:
+        assert daemon.get_ws_url() == f"ws://127.0.0.1:{port}/devtools/browser/abc"
+    finally:
+        server.shutdown()
+
+
+def test_browser_listening_ports_keeps_loopback_ports_of_browsers_only(monkeypatch):
+    import subprocess, types
+    lsof = "\n".join([
+        "p501", "cGoogle Chrome", "f60", "n127.0.0.1:9222", "f61", "n[::1]:9222", "f62", "n192.168.1.5:7000",
+        "p502", "cControlCenter", "f10", "n*:5000",
+        "p503", "cBrave Browser", "f12", "n*:9333",
+        "p504", "cpython3", "f4", "n127.0.0.1:4500",
+    ]) + "\n"
+    calls = []
+    monkeypatch.setattr(daemon.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(stdout=lsof))
+
+    assert _real_browser_listening_ports() == [9222, 9333]
+    assert calls and calls[0][0] == "lsof"
+
+
+def test_browser_listening_ports_is_empty_without_lsof(monkeypatch):
+    import subprocess
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(daemon.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(subprocess, "run", missing)
+    assert _real_browser_listening_ports() == []
 
 
 @needs_posix_perms

@@ -1456,11 +1456,11 @@ def _devtools_endpoint():
     """Where a DevTools endpoint accepts TCP connections, or None.
 
     BU_CDP_WS/BU_CDP_URL when set, else the port in each readable
-    DevToolsActivePort, then the common ports. Works where `ps` and the Chrome
-    profile are off limits (sandboxes)."""
+    DevToolsActivePort, then the browser's lsof listening ports and the common
+    ports. Works where the Chrome profile is off limits (sandboxes, macOS TCC)."""
     import socket
     from urllib.parse import urlparse
-    from .daemon import COMMON_DEVTOOLS_PORTS, PROFILES, _safe_connection_label
+    from .daemon import PROFILES, _safe_connection_label, devtools_probe_ports
     if url := os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL"):
         try:
             u = urlparse(url)
@@ -1475,7 +1475,7 @@ def _devtools_endpoint():
             ports.append(int((base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()[0]))
         except (OSError, ValueError, IndexError):
             pass
-    for port in dict.fromkeys([*ports, *COMMON_DEVTOOLS_PORTS]):
+    for port in dict.fromkeys([*ports, *devtools_probe_ports()]):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
             return f"127.0.0.1:{port}"
