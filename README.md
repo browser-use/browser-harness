@@ -1,5 +1,7 @@
 <img src="https://raw.githubusercontent.com/browser-use/media/main/browser-harness/banner-ink.svg" alt="Browser Harness" width="100%" />
 
+**Part of [Browser Use](https://browser-use.com), stealth browser infrastructure for AI agents.** 90.5% through bot walls on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers), #1 of 7 cloud browsers.
+
 > [!NOTE]
 > **Browser Harness is now the engine inside [Browser Use](https://github.com/browser-use/browser-use).** Use the `browser-use` CLI: same helpers and daemon, plus `browser-use login`, an MCP server (`browser-use --cli-mcp`) and `browser-use skill install`.
 >
