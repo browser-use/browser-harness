@@ -8,6 +8,9 @@
 - The `BU_CDP_URL` unreachable error shows only the HTTP status or error type, not the URL or its token.
 - A new CI check (`tools/cdp-url-guard/check.py`) fails when code builds a CDP URL by text join instead of with `cdp_path()`.
 
+### Cloud
+- `BU_BROWSER_TIMEOUT=<minutes>` (1..240) sets the server-side `timeout` of cloud browsers started by `BU_AUTOSPAWN`. Unset keeps the Browser Use default (60 min). An invalid value is ignored with a warning on stderr.
+
 ### Telemetry
 - `cli_event` no longer sends the CDP endpoint's hostname (`cdp_url`). It sends `cdp_kind` instead: `local` (loopback), `cloud` (Browser Use Cloud) or `remote`, or none without `BU_CDP_URL`/`BU_CDP_WS`. No hostname, IP or port leaves the machine.
 - Feedback (`report_issue()`, `browser-harness feedback`, MCP `browser_feedback`) now respects the telemetry opt-out like `report_run()`: with `BH_TELEMETRY=0`, `BROWSER_HARNESS_TELEMETRY=0`, `ANONYMIZED_TELEMETRY=false` or `browser-harness telemetry disable`, nothing is sent and the caller gets `Not sent: telemetry is off (<switch>). Nothing left this machine.` (`browser-harness feedback` exits 1).
