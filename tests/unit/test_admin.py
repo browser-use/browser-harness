@@ -2058,8 +2058,20 @@ def test_doctor_json_counts_a_live_port_as_chrome_when_ps_is_blocked(monkeypatch
     monkeypatch.setattr(admin, "daemon_browser_ready", lambda name=None: False)
     monkeypatch.setattr(admin, "daemon_alive", lambda name=None: True)
 
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
     assert admin.run_doctor_json() == 0
     assert json.loads(capsys.readouterr().out)["chrome_running"] is True
+
+
+def test_doctor_json_healthy_stays_a_bool_when_chrome_is_unknown(monkeypatch, capsys):
+    monkeypatch.setattr(admin, "_chrome_running", lambda: None)
+    monkeypatch.setattr(admin, "daemon_browser_ready", lambda name=None: False)
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: True)
+
+    assert admin.run_doctor_json() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["healthy"] is False and report["chrome_running"] is None
 
 
 def test_devtools_endpoint_probes_common_ports_without_the_profile(monkeypatch, tmp_path):
@@ -2090,13 +2102,13 @@ def test_cdp_endpoint_approval_outlasts_startup_wait_and_prints_the_hint(tmp_pat
     monkeypatch.setattr(admin.ipc, "log_path", lambda name: tmp_path / "daemon.log")
     monkeypatch.setattr(admin.ipc, "spawn_kwargs", lambda: {})
     monkeypatch.setattr(admin, "_is_local_chrome_mode", lambda env: False)
-    monkeypatch.setattr(admin, "_daemon_wait_windows", lambda wait, local: (0.3, 5.0))
+    monkeypatch.setattr(admin, "_daemon_wait_windows", lambda wait, local: (0.3, 8.0))
     monkeypatch.setattr(admin, "_parked_daemon_pid", lambda name=None: None)
     monkeypatch.setattr(admin, "_starting_daemon_pid", lambda name=None: None)
     monkeypatch.setattr(admin, "_process_start_time", lambda pid: "start")
     monkeypatch.setattr(admin, "_check_cdp_endpoint", lambda name, env: None)
     monkeypatch.setattr(admin, "_log_tail", lambda name=None: "handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
-    approved_at = time.monotonic() + 2.6  # person clicks Allow well after the 0.3s startup bound
+    approved_at = time.monotonic() + 5.6  # person clicks Allow well after the 0.3s startup bound
     monkeypatch.setattr(admin, "daemon_alive", lambda name=None: time.monotonic() > approved_at)
 
     class Waiting:
@@ -2110,8 +2122,8 @@ def test_cdp_endpoint_approval_outlasts_startup_wait_and_prints_the_hint(tmp_pat
     admin._ensure_daemon(env={"BU_CDP_WS": "ws://127.0.0.1:9222/devtools/browser/x"})
 
     err = capsys.readouterr().err
-    assert 'Chrome is asking "Allow remote debugging?"' in err
-    assert "BU_CDP_WS/BU_CDP_URL" in err
+    assert "still waiting on ws://127.0.0.1:9222" in err
+    assert 'If that Chrome shows "Allow remote debugging?"' in err
 
 
 def test_unreadable_profile_surfaces_once_instead_of_didnt_come_up(tmp_path, monkeypatch):

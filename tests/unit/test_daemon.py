@@ -2013,6 +2013,8 @@ needs_posix_perms = pytest.mark.skipif(
 @pytest.fixture
 def locked_profile(tmp_path, monkeypatch):
     """A Chrome profile dir whose files this process may not read."""
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
     profile = tmp_path / "google-chrome"
     profile.mkdir()
     (profile / "Local State").write_text('{"devtools": {"remote_debugging": {"user-enabled": true}}}')
@@ -2134,6 +2136,7 @@ def test_cdp_endpoint_waits_for_approval_and_says_so(monkeypatch):
             return {"targetInfos": []}
 
     monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "240")
+    monkeypatch.setattr(daemon, "_tcp_reachable", lambda url: True)
     monkeypatch.setattr(daemon, "log", logged.append)
     monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1:1/devtools/browser/x")
     monkeypatch.setattr(daemon, "_PatientCDPClient", FakeClient)
@@ -2186,6 +2189,7 @@ def test_cdp_approval_timeout_reports_who_to_ask(monkeypatch):
     monkeypatch.setattr(daemon, "log", lambda m: None)
     monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1:1/devtools/browser/x")
     monkeypatch.setattr(daemon, "_PatientCDPClient", Hung)
+    monkeypatch.setattr(daemon, "_tcp_reachable", lambda url: True)
     monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
 
     with pytest.raises(RuntimeError, match=r"within 7s -- if Chrome showed 'Allow remote debugging\?', nobody clicked Allow"):
@@ -2199,3 +2203,52 @@ def test_cdp_approval_timeout_env_is_bounded(monkeypatch):
     assert daemon.cdp_approval_timeout() == 300.0
     monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "0")
     assert daemon.cdp_approval_timeout() == 1.0
+
+
+def test_unreachable_cdp_host_keeps_the_short_timeout_and_no_allow_hint(monkeypatch):
+    """A host that drops SYNs must not park every call for minutes behind a fake Allow hint."""
+    import types
+
+    made, logged = [], []
+
+    class Plain:
+        def __init__(self, url, **kwargs):
+            made.append("plain")
+            self._event_registry = types.SimpleNamespace(handle_event=None)
+
+        async def start(self):
+            pass
+
+        async def send_raw(self, method, params=None, session_id=None):
+            return {"targetInfos": []}
+
+    class Patient(Plain):
+        def __init__(self, url, **kwargs):
+            made.append("patient")
+            super().__init__(url)
+
+    monkeypatch.setattr(daemon, "log", logged.append)
+    monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://10.255.255.1:9222/devtools/browser/x")
+    monkeypatch.setattr(daemon, "_tcp_reachable", lambda url: False)
+    monkeypatch.setattr(daemon, "CDPClient", Plain)
+    monkeypatch.setattr(daemon, "_PatientCDPClient", Patient)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    monkeypatch.setattr(daemon.ipc, "write_remote_marker", lambda *a: None)
+
+    asyncio.run(daemon.Daemon().start())
+
+    assert made == ["plain"]
+    assert not any(m.startswith("handshake-wait") for m in logged)
+
+
+def test_tcp_reachable():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    try:
+        assert daemon._tcp_reachable(f"ws://127.0.0.1:{port}/devtools/browser/x")
+    finally:
+        listener.close()
+    assert not daemon._tcp_reachable(f"ws://127.0.0.1:{port}/devtools/browser/x", timeout=0.5)
+    assert not daemon._tcp_reachable("not a url")

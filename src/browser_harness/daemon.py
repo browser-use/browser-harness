@@ -699,6 +699,18 @@ def harness_opened_inspect():
         return False
 
 
+def _tcp_reachable(url, timeout=5.0):
+    """Does url's host:port accept a TCP connection? (Proxied setups answer False
+    and keep the default handshake timeout.)"""
+    try:
+        u = urlparse(url)
+        port = u.port or (443 if u.scheme in ("wss", "https") else 80)
+        socket.create_connection((u.hostname, port), timeout=timeout).close()
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 class _PatientCDPClient(CDPClient):
     """CDPClient whose handshake waits for Chrome's Allow sheet: no deadline for
     local Chrome, cdp_approval_timeout() for BU_CDP_WS/BU_CDP_URL."""
@@ -1280,17 +1292,20 @@ class Daemon:
         log(f"connecting to {_safe_connection_label(url)}")
         if BROWSER_KIND == "local":
             self.cdp = _PatientCDPClient(url)
-        elif BROWSER_KIND == "cdp":
+        elif BROWSER_KIND == "cdp" and await asyncio.to_thread(_tcp_reachable, url):
+            # The host answered: a handshake that now stalls is Chrome holding the
+            # upgrade for its Allow sheet, so wait for a person. An unreachable host
+            # keeps websockets' short default and fails fast, with no Allow hint.
             self.cdp = _PatientCDPClient(url, open_timeout=cdp_approval_timeout())
         else:
             self.cdp = CDPClient(url)
-        if BROWSER_KIND in ("local", "cdp"):
+        if isinstance(self.cdp, _PatientCDPClient):
             # Allow while this handshake is still parked on the popup
             log("handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
         try:
             await self._start_cdp_retrying_early_denials(url)
         except Exception as e:
-            if BROWSER_KIND == "cdp" and isinstance(e, TimeoutError):
+            if BROWSER_KIND == "cdp" and isinstance(self.cdp, _PatientCDPClient) and isinstance(e, TimeoutError):
                 raise RuntimeError(
                     f"CDP WS handshake failed: no answer from {_safe_connection_label(url)} within {cdp_approval_timeout():g}s -- "
                     "if Chrome showed 'Allow remote debugging?', nobody clicked Allow; otherwise the endpoint is not answering. "

@@ -801,24 +801,28 @@ def _ensure_daemon(wait=None, name=None, env=None):
             if not approval_waiting and log_tail.startswith("handshake-wait"):
                 approval_waiting = True
                 deadline = None if approval_wait is None else max(deadline, spawned + approval_wait)
-            if not hinted and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
+            # A hosted CDP endpoint can take a few seconds to boot; only a longer
+            # stall on a BU_CDP_WS/BU_CDP_URL looks like Chrome's Allow sheet.
+            if not hinted and time.monotonic() - spawned > (2 if local else 5) and log_tail.startswith("handshake-wait"):
                 daemon_name = name or NAME
                 approve_command = (
                     "browser-harness mac-approve"
                     if daemon_name == "default"
                     else f"BU_NAME={daemon_name} browser-harness mac-approve"
                 )
-                action = (
-                    f"run `{approve_command}` in another shell or click Allow"
-                    if sys.platform == "darwin"
-                    else "click Allow"
-                )
-                if not local:
-                    action += " in the Chrome that BU_CDP_WS/BU_CDP_URL points at"
-                print(
-                    f'browser-harness: Chrome is asking "Allow remote debugging?" — {action} to continue.',
-                    file=sys.stderr,
-                )
+                from urllib.parse import urlparse
+                endpoint = e.get("BU_CDP_WS") or e.get("BU_CDP_URL") or ""
+                on_this_mac = sys.platform == "darwin" and (local or urlparse(endpoint).hostname in ("127.0.0.1", "localhost", "::1"))
+                action = f"run `{approve_command}` in another shell or click Allow" if on_this_mac else "click Allow"
+                if local:
+                    print(f'browser-harness: Chrome is asking "Allow remote debugging?" — {action} to continue.', file=sys.stderr)
+                else:
+                    from .daemon import _safe_connection_label
+                    print(
+                        f"browser-harness: still waiting on {_safe_connection_label(endpoint)}. "
+                        f'If that Chrome shows "Allow remote debugging?", {action} to continue.',
+                        file=sys.stderr,
+                    )
                 hinted = True
             time.sleep(0.2)
         msg = _log_tail(name) or ""
@@ -1804,11 +1808,11 @@ def run_doctor_json(require_existing_daemon=False):
     """
     strict = bool(require_existing_daemon)
     chrome = None if strict else _chrome_running()
-    if not strict and not chrome and _devtools_endpoint():
-        chrome = True  # process list blocked or under another name, but DevTools answers
+    if chrome is None and not strict and _is_local_chrome_mode() and _devtools_endpoint():
+        chrome = True  # process list blocked (sandbox), but a loopback DevTools port answers
     browser_ready = daemon_browser_ready(NAME)
     daemon = browser_ready or daemon_alive(NAME)
-    healthy = (daemon and browser_ready) if strict else (browser_ready or (chrome and daemon))
+    healthy = bool((daemon and browser_ready) if strict else (browser_ready or (chrome and daemon)))
     report = {
         "schema_version": 1,
         "healthy": healthy,
