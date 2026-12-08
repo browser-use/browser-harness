@@ -158,7 +158,7 @@ def test_connecting_to_a_remote_browser_binds_the_name(monkeypatch, kind, marked
     written = []
 
     class FakeClient:
-        def __init__(self, url):
+        def __init__(self, url, **kwargs):
             self._event_registry = types.SimpleNamespace(handle_event=None)
 
         async def start(self):
@@ -2000,3 +2000,202 @@ def test_cdp_deny_corrupt_marker_fails_closed(monkeypatch):
 
     with pytest.raises(ValueError, match="garbage"):
         daemon.Daemon()
+
+
+# --- unreadable Chrome profile (sandbox / macOS TCC, #867) -------------------
+
+needs_posix_perms = pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions that apply to this user",
+)
+
+
+@pytest.fixture
+def locked_profile(tmp_path, monkeypatch):
+    """A Chrome profile dir whose files this process may not read."""
+    profile = tmp_path / "google-chrome"
+    profile.mkdir()
+    (profile / "Local State").write_text('{"devtools": {"remote_debugging": {"user-enabled": true}}}')
+    (profile / "DevToolsActivePort").write_text("1\n/devtools/browser/x\n")
+    profile.chmod(0)
+    monkeypatch.setattr(daemon, "PROFILES", [profile])
+    yield profile
+    profile.chmod(0o700)
+
+
+def _free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@needs_posix_perms
+def test_unreadable_profile_is_named_not_blamed_on_the_toggle(locked_profile, monkeypatch):
+    monkeypatch.setattr(daemon, "COMMON_DEVTOOLS_PORTS", (_free_port(),))
+    monkeypatch.setattr(daemon, "NO_TOGGLE_GRACE", 0)
+    monkeypatch.setattr(daemon, "TOGGLE_BOOT_GRACE", 0)
+
+    with pytest.raises(RuntimeError) as e:
+        daemon.get_ws_url()
+
+    msg = str(e.value)
+    assert f"cannot read {locked_profile}/Local State: permission denied" in msg
+    assert "BU_CDP_WS" in msg
+    assert "chrome://inspect" not in msg and "chrome-not-running" not in msg
+
+
+@needs_posix_perms
+def test_unreadable_profile_still_connects_through_a_common_port(locked_profile, monkeypatch):
+    """Can't read DevToolsActivePort, but Chrome answers /json/version on 9222: connect."""
+    import http.server, threading
+
+    class Version(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/abc"}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Version)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(daemon, "COMMON_DEVTOOLS_PORTS", (_free_port(), port))
+    monkeypatch.setattr(daemon, "NO_TOGGLE_GRACE", 0)
+    monkeypatch.setattr(daemon, "TOGGLE_BOOT_GRACE", 0)
+    try:
+        assert daemon.get_ws_url() == f"ws://127.0.0.1:{port}/devtools/browser/abc"
+    finally:
+        server.shutdown()
+
+
+@needs_posix_perms
+def test_unreadable_profile_with_approval_mode_port_says_which_ws_to_set(locked_profile, monkeypatch):
+    """Chrome 147+ approval mode hides /json/version (404): point at BU_CDP_WS for that port."""
+    import http.server, threading
+
+    class NotFound(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NotFound)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(daemon, "COMMON_DEVTOOLS_PORTS", (port,))
+    monkeypatch.setattr(daemon, "NO_TOGGLE_GRACE", 0)
+    monkeypatch.setattr(daemon, "TOGGLE_BOOT_GRACE", 0)
+    try:
+        with pytest.raises(RuntimeError, match=rf"permission denied.*listening on 127\.0\.0\.1:{port}.*BU_CDP_WS=ws://127\.0\.0\.1:{port}"):
+            daemon.get_ws_url()
+    finally:
+        server.shutdown()
+
+
+@needs_posix_perms
+def test_unreadable_devtools_active_port_does_not_crash_bu_cdp_url_fallback(locked_profile):
+    assert daemon._ws_from_devtools_active_port("http://127.0.0.1:9222") is None
+
+
+@needs_posix_perms
+def test_unreadable_singleton_lock_does_not_mean_chrome_is_closed(locked_profile):
+    assert daemon.browser_running_for_profile(locked_profile) is True
+
+
+def test_readable_profiles_have_no_unreadable_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, "PROFILES", [tmp_path / "missing", tmp_path])
+    (tmp_path / "Local State").write_text("{}")
+    assert daemon.unreadable_profile_files() == []
+    assert daemon.unreadable_note() == ""
+
+
+# --- BU_CDP_WS / BU_CDP_URL waits for Chrome's Allow sheet ------------------
+
+def test_cdp_endpoint_waits_for_approval_and_says_so(monkeypatch):
+    import types
+
+    made, logged = [], []
+
+    class FakeClient:
+        def __init__(self, url, open_timeout="default", **kwargs):
+            made.append(open_timeout)
+            self._event_registry = types.SimpleNamespace(handle_event=None)
+
+        async def start(self):
+            pass
+
+        async def send_raw(self, method, params=None, session_id=None):
+            return {"targetInfos": []}
+
+    monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "240")
+    monkeypatch.setattr(daemon, "log", logged.append)
+    monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1:1/devtools/browser/x")
+    monkeypatch.setattr(daemon, "_PatientCDPClient", FakeClient)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    monkeypatch.setattr(daemon.ipc, "write_remote_marker", lambda *a: None)
+
+    asyncio.run(daemon.Daemon().start())
+
+    assert made == [240.0]
+    assert any(m.startswith("handshake-wait") for m in logged)
+
+
+def test_patient_client_holds_the_handshake_past_its_open_timeout_only():
+    """The open_timeout really reaches websockets: a held upgrade fails at the cap, passes under it."""
+    import websockets
+
+    async def run(hold, open_timeout):
+        async def slow(connection, request):
+            await asyncio.sleep(hold)  # Chrome holding the upgrade while its Allow sheet is up
+
+        async def echo(ws):
+            async for m in ws:
+                await ws.send(m)
+
+        async with websockets.serve(echo, "127.0.0.1", 0, process_request=slow) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = daemon._PatientCDPClient(f"ws://127.0.0.1:{port}", open_timeout=open_timeout)
+            try:
+                await client.start()
+                return "connected"
+            except TimeoutError:
+                return "timeout"
+            finally:
+                await client.stop() if client.ws else None
+
+    assert asyncio.run(run(hold=0.6, open_timeout=0.2)) == "timeout"
+    assert asyncio.run(run(hold=0.6, open_timeout=5)) == "connected"
+
+
+def test_cdp_approval_timeout_reports_who_to_ask(monkeypatch):
+    class Hung:
+        def __init__(self, url, **kwargs):
+            pass
+
+        async def start(self):
+            raise TimeoutError("timed out during opening handshake")
+
+    monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "7")
+    monkeypatch.setenv("BU_CDP_WS", "ws://127.0.0.1:1/devtools/browser/x")
+    monkeypatch.setattr(daemon, "log", lambda m: None)
+    monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1:1/devtools/browser/x")
+    monkeypatch.setattr(daemon, "_PatientCDPClient", Hung)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+
+    with pytest.raises(RuntimeError, match=r"within 7s -- if Chrome showed 'Allow remote debugging\?', nobody clicked Allow"):
+        asyncio.run(daemon.Daemon().start())
+
+
+def test_cdp_approval_timeout_env_is_bounded(monkeypatch):
+    monkeypatch.delenv("BH_CDP_APPROVAL_TIMEOUT", raising=False)
+    assert daemon.cdp_approval_timeout() == 300.0
+    monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "junk")
+    assert daemon.cdp_approval_timeout() == 300.0
+    monkeypatch.setenv("BH_CDP_APPROVAL_TIMEOUT", "0")
+    assert daemon.cdp_approval_timeout() == 1.0

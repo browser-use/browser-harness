@@ -382,11 +382,20 @@ def _is_local_chrome_mode(env=None):
 
 
 def _daemon_wait_windows(wait, local):
-    """Return normal startup and Chrome-approval wait windows in seconds."""
+    """Return normal startup and Chrome-approval wait windows in seconds.
+
+    Local Chrome waits on the Allow sheet without a deadline; BU_CDP_WS/BU_CDP_URL
+    waits a little past the daemon's own cdp_approval_timeout() so its final error
+    reaches the caller. Cloud daemons never log handshake-wait, so the approval
+    window never applies to them."""
     explicit_wait = wait is not None
     startup_wait = float(wait) if explicit_wait else 60.0
-    approval_wait = None if local and not explicit_wait else startup_wait
-    return startup_wait, approval_wait
+    if explicit_wait:
+        return startup_wait, startup_wait
+    if local:
+        return startup_wait, None
+    from .daemon import cdp_approval_timeout
+    return startup_wait, max(startup_wait, cdp_approval_timeout() + 10)
 
 
 def daemon_alive(name=None):
@@ -774,7 +783,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
             stderr_sink.close()
         spawned = time.monotonic()
         deadline = spawned + startup_wait
-        hinted = not local
+        hinted = False
         approval_waiting = False
         pending_died = False
         while deadline is None or time.monotonic() < deadline:
@@ -789,7 +798,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 pending_died = True
                 break
             log_tail = _log_tail(name) or ""
-            if local and not approval_waiting and log_tail.startswith("handshake-wait"):
+            if not approval_waiting and log_tail.startswith("handshake-wait"):
                 approval_waiting = True
                 deadline = None if approval_wait is None else max(deadline, spawned + approval_wait)
             if not hinted and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
@@ -804,6 +813,8 @@ def _ensure_daemon(wait=None, name=None, env=None):
                     if sys.platform == "darwin"
                     else "click Allow"
                 )
+                if not local:
+                    action += " in the Chrome that BU_CDP_WS/BU_CDP_URL points at"
                 print(
                     f'browser-harness: Chrome is asking "Allow remote debugging?" — {action} to continue.',
                     file=sys.stderr,
@@ -842,8 +853,10 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 if _pid_number(ipc.pid_path(name or NAME)) not in (None, pending_pid):
                     continue  # a concurrent caller published a successor
                 launched_browser = _launch_and_wait_for_browser(name)
+            if "cannot read " in msg and "permission denied" in msg:
+                break  # sandbox/TCC hides the profile: a respawn reads the same nothing
             continue
-        if local and msg.startswith("handshake-wait"):
+        if msg.startswith("handshake-wait"):
             # Leave it running: this daemon's connection is what holds the popup
             # on screen. Killing it dropped the popup and the retry raised a new
             # one, which is how a single approval turned into an endless prompt.
@@ -892,7 +905,9 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 "Retry after the user confirms; do not retry before."
             )
         raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
-    raise RuntimeError(f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
+    last = _log_tail(name) or ""
+    reason = last.removeprefix("fatal: ") if last.startswith("fatal: ") else f"check {ipc.log_path(name or NAME)}"
+    raise RuntimeError(f"daemon {name or NAME} didn't come up -- {reason}")
 
 
 def require_existing_daemon(name=None):
@@ -1426,11 +1441,43 @@ def _chrome_running():
             out = subprocess.check_output(["tasklist"], text=True, errors="replace", timeout=5)
             names = ("chrome.exe", "msedge.exe", "helium.exe")
         else:
-            out = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True, errors="replace", timeout=5)
+            out = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True, errors="replace", timeout=5, stderr=subprocess.DEVNULL)
             names = ("Google Chrome", "chrome", "chromium", "Microsoft Edge", "msedge", "helium")
         return any(n.lower() in out.lower() for n in names)
     except Exception:
-        return False
+        return None  # can't list processes (sandbox): unknown, not "not running"
+
+
+def _devtools_endpoint():
+    """Where a DevTools endpoint accepts TCP connections, or None.
+
+    BU_CDP_WS/BU_CDP_URL when set, else the port in each readable
+    DevToolsActivePort, then the common ports. Works where `ps` and the Chrome
+    profile are off limits (sandboxes)."""
+    import socket
+    from urllib.parse import urlparse
+    from .daemon import COMMON_DEVTOOLS_PORTS, PROFILES, _safe_connection_label
+    if url := os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL"):
+        try:
+            u = urlparse(url)
+            port = u.port or (443 if u.scheme in ("wss", "https") else 80)
+            socket.create_connection((u.hostname, port), timeout=1).close()
+            return _safe_connection_label(url)
+        except (OSError, TypeError, ValueError):
+            return None
+    ports = []
+    for base in PROFILES:
+        try:
+            ports.append(int((base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+    for port in dict.fromkeys([*ports, *COMMON_DEVTOOLS_PORTS]):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            return f"127.0.0.1:{port}"
+        except OSError:
+            continue
+    return None
 
 
 _BROWSER_LAUNCH = (
@@ -1683,7 +1730,10 @@ def run_doctor():
     import platform, sys
     cur = _version()
     mode = _install_mode()
+    from .daemon import COMMON_DEVTOOLS_PORTS, unreadable_profile_files
     chrome = _chrome_running()
+    endpoint = _devtools_endpoint()
+    unreadable = unreadable_profile_files()
     daemon = daemon_alive()
     connections = browser_connections()
     try:
@@ -1699,7 +1749,7 @@ def run_doctor():
     doc_url = _snap_linux_headless_doc_url()
 
     def row(label, ok, detail=""):
-        mark = "ok  " if ok else "FAIL"
+        mark = "warn" if ok is None else "ok  " if ok else "FAIL"
         print(f"  [{mark}] {label}{(' — ' + detail) if detail else ''}")
 
     print(f"{cli_name()} doctor")
@@ -1717,7 +1767,19 @@ def run_doctor():
             print(f"Browser: {bname} (snap) — WARNING: Snap confinement prevents CDP binding.")
             print(f"  Fix: Install Chrome natively (see docs/snap-linux-headless.md)")
             print(f"  Docs: {doc_url}")
-    row("chrome running", chrome, "" if chrome else "start chrome/edge")
+    probed = "BU_CDP_WS/BU_CDP_URL" if os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL") else \
+        "127.0.0.1:" + "/".join(str(p) for p in COMMON_DEVTOOLS_PORTS)
+    if chrome:
+        row("chrome running", True)
+    elif endpoint:
+        row("chrome running", True, f"DevTools answers on {endpoint}" + (" (process list blocked)" if chrome is None else ""))
+    elif chrome is None:
+        row("chrome running", None, f"unknown: process list blocked and no DevTools endpoint answered on {probed}")
+    else:
+        row("chrome running", False, "start chrome/edge")
+    for path in unreadable:
+        row("chrome profile", None, f"cannot read {path}: permission denied")
+    row("devtools endpoint", bool(endpoint), endpoint or f"none answered on {probed}")
     row("daemon alive", daemon, "" if daemon else "see install.md")
     row("active browser connections", bool(connections), str(len(connections)))
     for conn in connections:
@@ -1730,7 +1792,7 @@ def run_doctor():
             print(f"        {conn['name']} — active page: (no real page)")
     row("Browser Use cloud auth", cloud_auth, auth_state.get("source") or auth_state.get("reason") or f"optional: {cli_name()} auth login")
     # Core health = chrome + daemon. Cloud auth is optional.
-    return 0 if (chrome and daemon) else 1
+    return 0 if ((chrome or endpoint) and daemon) else 1
 
 
 def run_doctor_json(require_existing_daemon=False):
@@ -1742,6 +1804,8 @@ def run_doctor_json(require_existing_daemon=False):
     """
     strict = bool(require_existing_daemon)
     chrome = None if strict else _chrome_running()
+    if not strict and not chrome and _devtools_endpoint():
+        chrome = True  # process list blocked or under another name, but DevTools answers
     browser_ready = daemon_browser_ready(NAME)
     daemon = browser_ready or daemon_alive(NAME)
     healthy = (daemon and browser_ready) if strict else (browser_ready or (chrome and daemon))
