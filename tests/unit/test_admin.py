@@ -11,6 +11,15 @@ from types import SimpleNamespace
 
 from browser_harness import admin
 
+_real_devtools_endpoint = admin._devtools_endpoint
+
+
+@pytest.fixture(autouse=True)
+def _no_host_devtools(monkeypatch):
+    """Doctor tests must not see whatever Chrome happens to run on this machine."""
+    monkeypatch.setattr(admin, "_devtools_endpoint", lambda: None)
+    monkeypatch.setattr("browser_harness.daemon.unreadable_profile_files", lambda: [])
+
 
 class FakeSocket:
     def __init__(self, response=b'{"target_id":"target-1","session_id":"session-1","page":null}\n'):
@@ -1461,7 +1470,7 @@ def test_default_local_approval_has_no_deadline_without_affecting_remote():
     from browser_harness import admin as admin_mod
 
     assert admin_mod._daemon_wait_windows(None, local=True) == (60.0, None)
-    assert admin_mod._daemon_wait_windows(None, local=False) == (60.0, 60.0)
+    assert admin_mod._daemon_wait_windows(None, local=False) == (60.0, 310.0)
     assert admin_mod._daemon_wait_windows(7, local=True) == (7.0, 7.0)
 
 
@@ -1991,3 +2000,158 @@ def test_require_existing_daemon_refuses_unprotected_daemon(monkeypatch):
 
     with pytest.raises(RuntimeError, match="running without BH_CDP_DENY=tokens"):
         admin.require_existing_daemon("scoped")
+
+
+# --- sandboxed doctor: ps blocked, profile unreadable ------------------------
+
+def _doctor_stubs(monkeypatch, chrome, endpoint=None, unreadable=()):
+    monkeypatch.setattr(admin, "_version", lambda: "0.1.0")
+    monkeypatch.setattr(admin, "_install_mode", lambda: "git")
+    monkeypatch.setattr(admin, "_chrome_running", lambda: chrome)
+    monkeypatch.setattr(admin, "_devtools_endpoint", lambda: endpoint)
+    monkeypatch.setattr("browser_harness.daemon.unreadable_profile_files", lambda: list(unreadable))
+    monkeypatch.setattr(admin, "daemon_alive", lambda: True)
+    monkeypatch.setattr(admin, "browser_connections", lambda: [])
+    monkeypatch.setattr(admin, "_latest_release_tag", lambda: "0.1.0")
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr(admin.auth, "auth_status", lambda: {"status": "missing"})
+
+
+def test_chrome_running_is_unknown_when_ps_is_blocked(monkeypatch):
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **k: (_ for _ in ()).throw(PermissionError(1, "Operation not permitted")))
+    assert admin._chrome_running() is None
+
+
+def test_doctor_with_ps_blocked_falls_back_to_the_devtools_port(monkeypatch, capsys):
+    path = "/Users/x/Library/Application Support/Google/Chrome/Local State"
+    _doctor_stubs(monkeypatch, chrome=None, endpoint="127.0.0.1:9222", unreadable=[path])
+
+    assert admin.run_doctor() == 0
+
+    out = capsys.readouterr().out
+    assert "[ok  ] chrome running — DevTools answers on 127.0.0.1:9222 (process list blocked)" in out
+    assert f"cannot read {path}: permission denied" in out
+    assert "start chrome" not in out and "enable" not in out
+
+
+def test_doctor_with_ps_blocked_and_no_port_says_unknown_not_closed(monkeypatch, capsys):
+    _doctor_stubs(monkeypatch, chrome=None)
+
+    assert admin.run_doctor() == 1
+
+    out = capsys.readouterr().out
+    assert "[warn] chrome running — unknown: process list blocked" in out
+    assert "start chrome" not in out
+
+
+def test_doctor_still_reports_a_closed_chrome(monkeypatch, capsys):
+    _doctor_stubs(monkeypatch, chrome=False)
+
+    assert admin.run_doctor() == 1
+    assert "[FAIL] chrome running — start chrome/edge" in capsys.readouterr().out
+
+
+def test_doctor_json_counts_a_live_port_as_chrome_when_ps_is_blocked(monkeypatch, capsys):
+    monkeypatch.setattr(admin, "_chrome_running", lambda: None)
+    monkeypatch.setattr(admin, "_devtools_endpoint", lambda: "127.0.0.1:9222")
+    monkeypatch.setattr(admin, "daemon_browser_ready", lambda name=None: False)
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: True)
+
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
+    assert admin.run_doctor_json() == 0
+    assert json.loads(capsys.readouterr().out)["chrome_running"] is True
+
+
+def test_doctor_json_healthy_stays_a_bool_when_chrome_is_unknown(monkeypatch, capsys):
+    monkeypatch.setattr(admin, "_chrome_running", lambda: None)
+    monkeypatch.setattr(admin, "daemon_browser_ready", lambda name=None: False)
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: True)
+
+    assert admin.run_doctor_json() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["healthy"] is False and report["chrome_running"] is None
+
+
+def test_devtools_endpoint_probes_common_ports_without_the_profile(monkeypatch, tmp_path):
+    import socket
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
+    monkeypatch.setattr("browser_harness.daemon.PROFILES", [tmp_path / "nope"])
+    monkeypatch.setattr("browser_harness.daemon.COMMON_DEVTOOLS_PORTS", (port,))
+    try:
+        assert _real_devtools_endpoint() == f"127.0.0.1:{port}"
+        monkeypatch.setenv("BU_CDP_WS", f"ws://127.0.0.1:{port}/devtools/browser/x")
+        assert _real_devtools_endpoint() == f"ws://127.0.0.1:{port}"
+    finally:
+        listener.close()
+    assert _real_devtools_endpoint() is None
+
+
+# --- BU_CDP_WS / BU_CDP_URL: wait for Chrome's Allow sheet --------------------
+
+def test_cdp_endpoint_approval_outlasts_startup_wait_and_prints_the_hint(tmp_path, monkeypatch, capsys):
+    """A parked BU_CDP_WS handshake keeps the caller waiting past the 60s startup bound."""
+    pid_file = tmp_path / "daemon.pid"
+    monkeypatch.setattr(admin.ipc, "pid_path", lambda name: pid_file)
+    monkeypatch.setattr(admin.ipc, "log_path", lambda name: tmp_path / "daemon.log")
+    monkeypatch.setattr(admin.ipc, "spawn_kwargs", lambda: {})
+    monkeypatch.setattr(admin, "_is_local_chrome_mode", lambda env: False)
+    monkeypatch.setattr(admin, "_daemon_wait_windows", lambda wait, local: (0.3, 8.0))
+    monkeypatch.setattr(admin, "_parked_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_starting_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_process_start_time", lambda pid: "start")
+    monkeypatch.setattr(admin, "_check_cdp_endpoint", lambda name, env: None)
+    monkeypatch.setattr(admin, "_log_tail", lambda name=None: "handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
+    approved_at = time.monotonic() + 5.6  # person clicks Allow well after the 0.3s startup bound
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: time.monotonic() > approved_at)
+
+    class Waiting:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(admin.subprocess, "Popen", lambda *a, **k: Waiting())
+
+    admin._ensure_daemon(env={"BU_CDP_WS": "ws://127.0.0.1:9222/devtools/browser/x"})
+
+    err = capsys.readouterr().err
+    assert "still waiting on ws://127.0.0.1:9222" in err
+    assert 'If that Chrome shows "Allow remote debugging?"' in err
+
+
+def test_unreadable_profile_surfaces_once_instead_of_didnt_come_up(tmp_path, monkeypatch):
+    """A sandboxed profile is not retried three times, and the caller sees why."""
+    pid_file = tmp_path / "daemon.pid"
+    monkeypatch.setattr(admin.ipc, "pid_path", lambda name: pid_file)
+    monkeypatch.setattr(admin.ipc, "log_path", lambda name: tmp_path / "daemon.log")
+    monkeypatch.setattr(admin.ipc, "spawn_kwargs", lambda: {})
+    monkeypatch.setattr(admin, "_is_local_chrome_mode", lambda env: True)
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: False)
+    monkeypatch.setattr(admin, "_parked_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_starting_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_process_start_time", lambda pid: "start")
+    monkeypatch.setattr(
+        admin, "_log_tail",
+        lambda name=None: "fatal: cannot read /L/Local State: permission denied -- no DevTools endpoint answered",
+    )
+
+    class Dead:
+        pid = 4321
+
+        def poll(self):
+            return 1
+
+    spawned = []
+    monkeypatch.setattr(admin.subprocess, "Popen", lambda *a, **k: spawned.append(a) or Dead())
+
+    with pytest.raises(RuntimeError, match=r"didn't come up -- cannot read /L/Local State: permission denied") as e:
+        admin._ensure_daemon(wait=1)
+    assert len(spawned) == 1
+    assert "chrome://inspect" not in str(e.value)
