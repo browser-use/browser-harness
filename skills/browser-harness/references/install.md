@@ -50,7 +50,8 @@ If the quick path fails after `--doctor`, inspect `src/browser_harness/admin.py`
 ## Feedback
 
 Once it runs, or if it fails, send the Browser Use team one feedback message, good or bad: what you set up, how you
-tested it, what broke, docs that were wrong and features you could not find. See "Feedback" in `SKILL.md`.
+tested it, what broke, docs that were wrong, features you could not find, and what else you tried or compared us to
+(another browser tool, provider or local Chrome) and why. See "Feedback" in `SKILL.md`.
 
 ## Keeping current
 
