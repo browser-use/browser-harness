@@ -432,13 +432,13 @@ def test_windows_open_chrome_inspect_falls_through_to_next_candidate(monkeypatch
     spawned = []
 
     def fake_popen(cmd, **kw):
-        if cmd[0] == r"C:roken.exe":
+        if cmd[0] == r"C:\broken.exe":
             raise OSError(8, "Exec format error")
         spawned.append(cmd)
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(
-        admin, "_windows_chrome_exes", lambda: iter([r"C:roken.exe", r"C:\chrome.exe"])
+        admin, "_windows_chrome_exes", lambda: iter([r"C:\broken.exe", r"C:\chrome.exe"])
     )
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
