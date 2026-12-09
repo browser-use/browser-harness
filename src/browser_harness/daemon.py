@@ -132,6 +132,19 @@ OWNS_BROWSER = BROWSER_KIND == "cdp" and os.environ.get("BH_OWNS_BROWSER", "").s
 # connection and another prompt. Chrome/process death and explicit cancellation
 # still terminate the pending connection.
 LOCAL_HANDSHAKE_TIMEOUT = None
+
+
+def cdp_approval_timeout():
+    """Seconds a BU_CDP_WS/BU_CDP_URL handshake waits for a person to click Allow.
+
+    Chrome holds the WebSocket upgrade until the "Allow remote debugging?" sheet
+    is answered; websockets' 10s default open_timeout dropped the connection (and
+    the sheet) long before anyone could click. Bounded, unlike local Chrome,
+    because the endpoint may be a remote host that never answers."""
+    try:
+        return max(1.0, float(os.environ.get("BH_CDP_APPROVAL_TIMEOUT", 300)))
+    except ValueError:
+        return 300.0
 # A 403 within this many seconds of connecting means Chrome had no window to show
 # the Allow dialog in (cold launch), not that a person clicked Cancel. /json is 404
 # in approval mode, so timing is the only signal; a wrong guess costs at most
@@ -354,6 +367,69 @@ def scrub_event(method, params):
     return True, params
 
 
+COMMON_DEVTOOLS_PORTS = (9222, 9223)
+# Chromium-family process names as lsof prints them (macOS app names, Linux binaries).
+_BROWSER_PROCESS = re.compile(r"(?i)^(google chrome|chrom|microsoft edge|msedge|brave|helium|comet|arc$|dia$)")
+
+
+def browser_listening_ports():
+    """Loopback TCP ports Chromium-family browsers listen on, per lsof.
+
+    Finds Chrome's DevTools port when DevToolsActivePort is missing or unreadable
+    (macOS refuses other apps' data even to an unsandboxed shell). Empty when
+    lsof is unavailable."""
+    if platform.system() == "Windows":
+        return []
+    import subprocess
+    try:
+        out = subprocess.run(["lsof", "-nP", "+c", "0", "-iTCP", "-sTCP:LISTEN", "-Fcn"],
+                             capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ports, browser = [], False
+    for line in out.splitlines():
+        if line.startswith("c"):
+            browser = bool(_BROWSER_PROCESS.match(line[1:]))
+        elif line.startswith("n") and browser:
+            host, _, port = line[1:].rpartition(":")
+            if host in ("127.0.0.1", "[::1]", "localhost", "*") and port.isdigit():
+                ports.append(int(port))
+    return list(dict.fromkeys(ports))
+
+
+def devtools_probe_ports():
+    """Ports to try for a DevTools endpoint when no DevToolsActivePort names one."""
+    return list(dict.fromkeys([*browser_listening_ports(), *COMMON_DEVTOOLS_PORTS]))
+
+
+def unreadable_profile_files():
+    """Chrome profile files this process may not read (sandbox, macOS TCC: EPERM/EACCES).
+
+    Callers name these instead of blaming the chrome://inspect toggle: an
+    unreadable Local State or DevToolsActivePort says nothing about whether
+    remote debugging is on."""
+    out = []
+    for base in PROFILES:
+        for name in ("Local State", "DevToolsActivePort"):
+            try:
+                with open(base / name, "rb"):
+                    pass
+            except PermissionError:
+                out.append(str(base / name))
+            except OSError:
+                pass
+    return out
+
+
+def unreadable_note(paths=None):
+    """'cannot read <path>: permission denied' for the first unreadable profile file, or ''."""
+    paths = unreadable_profile_files() if paths is None else paths
+    if not paths:
+        return ""
+    more = f" (and {len(paths) - 1} more profile file{'s' if len(paths) > 2 else ''})" if len(paths) > 1 else ""
+    return f"cannot read {paths[0]}: permission denied{more}"
+
+
 def _devtools_port_live(base):
     """True when something is listening on the profile's DevToolsActivePort port.
 
@@ -407,6 +483,8 @@ def browser_running_for_profile(base):
     """True when a running browser instance holds this user-data-dir (POSIX)"""
     try:
         target = os.readlink(str(base / "SingletonLock"))
+    except PermissionError:
+        return True  # can't tell (sandbox/TCC) -- don't report Chrome as closed
     except OSError:
         return False
     try:
@@ -495,7 +573,7 @@ def _ws_from_devtools_active_port(http_url: str) -> str | None:
     for base in PROFILES:
         try:
             active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:  # missing, or unreadable (sandbox/TCC, #867)
             continue
         port = active[0].strip() if active else ""
         ws_path = active[1].strip() if len(active) > 1 else ""
@@ -540,7 +618,7 @@ def get_ws_url():
         for base in PROFILES:
             try:
                 active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()
-            except (FileNotFoundError, NotADirectoryError):
+            except OSError:  # missing, or unreadable (sandbox/TCC, #867)
                 continue
             port = active[0].strip() if active else ""
             ws_path = active[1].strip() if len(active) > 1 else ""
@@ -574,15 +652,26 @@ def get_ws_url():
         if now > deadline - 30 + grace:
             break
         time.sleep(0.2)
-    for probe_port in (9222, 9223):
+    listening = []  # ports that answer HTTP but hide /json/version (Chrome 147+ approval mode)
+    probe_ports = devtools_probe_ports()
+    for probe_port in probe_ports:
         try:
             with urllib.request.urlopen(cdp_path(f"http://127.0.0.1:{probe_port}", "/json/version"), timeout=1) as r:
                 return json.loads(r.read())["webSocketDebuggerUrl"]
         except urllib.error.HTTPError as e:
             if e.code == 403:
                 raise RuntimeError("permission-blocked: Chrome is reachable, but the per-session Allow remote debugging popup has not been accepted")
+            listening.append(probe_port)
         except (OSError, KeyError, ValueError):
             continue
+    if note := unreadable_note():
+        if listening:
+            found = (f"Chrome DevTools is listening on 127.0.0.1:{listening[0]}, but its WebSocket path is only in "
+                     f"DevToolsActivePort -- set BU_CDP_WS=ws://127.0.0.1:{listening[0]}<second line of DevToolsActivePort>")
+        else:
+            ports = "/".join(str(p) for p in probe_ports)
+            found = f"no DevTools endpoint answered on 127.0.0.1:{ports} -- set BU_CDP_WS (or BU_CDP_URL) to Chrome's endpoint"
+        raise RuntimeError(f"{note} -- {found}, or let this process read the Chrome profile")
     if remote_debugging_user_enabled() is False:
         raise RuntimeError('remote debugging is turned off for this browser instance — enable chrome://inspect/#remote-debugging (tick "Allow remote debugging for this browser instance")')
     raise RuntimeError(f"DevToolsActivePort not found in {[str(p) for p in PROFILES]} — enable chrome://inspect/#remote-debugging, or set BU_CDP_WS for a remote browser")
@@ -643,14 +732,31 @@ def harness_opened_inspect():
         return False
 
 
+def _tcp_reachable(url, timeout=5.0):
+    """Does url's host:port accept a TCP connection? (Proxied setups answer False
+    and keep the default handshake timeout.)"""
+    try:
+        u = urlparse(url)
+        port = u.port or (443 if u.scheme in ("wss", "https") else 80)
+        socket.create_connection((u.hostname, port), timeout=timeout).close()
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 class _PatientCDPClient(CDPClient):
-    """CDPClient whose local Chrome approval handshake has no deadline."""
+    """CDPClient whose handshake waits for Chrome's Allow sheet: no deadline for
+    local Chrome, cdp_approval_timeout() for BU_CDP_WS/BU_CDP_URL."""
+
+    def __init__(self, url, open_timeout=LOCAL_HANDSHAKE_TIMEOUT, **kwargs):
+        super().__init__(url, **kwargs)
+        self.open_timeout = open_timeout
 
     async def start(self):
         import websockets
         if self.ws is not None:
             raise RuntimeError("Client is already started")
-        connect_kwargs = {"max_size": self.max_ws_frame_size, "open_timeout": LOCAL_HANDSHAKE_TIMEOUT}
+        connect_kwargs = {"max_size": self.max_ws_frame_size, "open_timeout": self.open_timeout}
         if self.additional_headers:
             connect_kwargs["additional_headers"] = self.additional_headers
         self.ws = await websockets.connect(self.url, **connect_kwargs)
@@ -1217,13 +1323,27 @@ class Daemon:
         self.stop = asyncio.Event()
         url = self.cdp_ws = get_ws_url()
         log(f"connecting to {_safe_connection_label(url)}")
-        self.cdp = _PatientCDPClient(url) if BROWSER_KIND == "local" else CDPClient(url)
         if BROWSER_KIND == "local":
+            self.cdp = _PatientCDPClient(url)
+        elif BROWSER_KIND == "cdp" and await asyncio.to_thread(_tcp_reachable, url):
+            # The host answered: a handshake that now stalls is Chrome holding the
+            # upgrade for its Allow sheet, so wait for a person. An unreachable host
+            # keeps websockets' short default and fails fast, with no Allow hint.
+            self.cdp = _PatientCDPClient(url, open_timeout=cdp_approval_timeout())
+        else:
+            self.cdp = CDPClient(url)
+        if isinstance(self.cdp, _PatientCDPClient):
             # Allow while this handshake is still parked on the popup
             log("handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
         try:
             await self._start_cdp_retrying_early_denials(url)
         except Exception as e:
+            if BROWSER_KIND == "cdp" and isinstance(self.cdp, _PatientCDPClient) and isinstance(e, TimeoutError):
+                raise RuntimeError(
+                    f"CDP WS handshake failed: no answer from {_safe_connection_label(url)} within {cdp_approval_timeout():g}s -- "
+                    "if Chrome showed 'Allow remote debugging?', nobody clicked Allow; otherwise the endpoint is not answering. "
+                    "Set BH_CDP_APPROVAL_TIMEOUT to wait longer."
+                )
             if os.environ.get("BU_CDP_WS"):
                 raise RuntimeError(
                     f"CDP WS handshake failed: {e} -- remote browser WebSocket connection failed. "
