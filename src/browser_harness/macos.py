@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .admin import _BROWSER_LAUNCH, _DEFAULT_LAUNCH, daemon_browser_ready
@@ -116,6 +118,72 @@ _ACCESSIBILITY_DETAIL = (
 )
 
 
+# Factory Use's Mac node runs agents in a macOS sandbox that denies osascript/Apple
+# Events. The Factory Use app (outside the box, with its own Accessibility grant)
+# presses Chrome's Allow sheet when a fresh request file appears:
+# <FU_DATA or ~/.local/share/fu-node>/chrome-allow = {"at": <unix s>, "chat": "<FU_CHAT>"}.
+FACTORY_USE_WAIT = 25.0  # the app looks for the sheet for 20 s of the request's 60
+_FACTORY_USE_SAID = "requested Allow from the Factory Use app"
+
+
+def _factory_use_dir() -> Path | None:
+    """The Factory Use Mac node's data folder, when it exists on this Mac."""
+    configured = os.environ.get("FU_DATA")
+    d = Path(configured) if configured else Path.home() / ".local/share/fu-node"
+    return d if d.is_dir() else None
+
+
+def request_factory_use_allow() -> Path | None:
+    """Ask the Factory Use app to press Chrome's Allow sheet. None = no Factory Use node here (or unwritable)."""
+    if platform.system() != "Darwin" or (d := _factory_use_dir()) is None:
+        return None
+    path = d / "chrome-allow"
+    tmp = d / f".chrome-allow.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps({"at": time.time(), "chat": os.environ.get("FU_CHAT", "")}))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+    return path
+
+
+def request_allow_if_boxed() -> bool:
+    """Connect path: this process cannot press Allow itself (not trusted for
+    Accessibility, e.g. inside the Factory Use sandbox) and the Factory Use app is
+    here: ask it. True = asked."""
+    if _accessibility_trusted() is True:
+        return False
+    return request_factory_use_allow() is not None
+
+
+def _sandbox_denied(detail: str) -> bool:
+    """osascript's own words for "this process may not script other apps"."""
+    d = detail.lower()
+    return any(w in d for w in ("not authorized", "assistive", "not allowed", "not permitted", "sandbox", "-1743", "-10004"))
+
+
+def _approve_via_factory_use(wait: float = FACTORY_USE_WAIT):
+    """Hand the click to the Factory Use app and wait for the connection. None = no Factory Use here."""
+    if request_factory_use_allow() is None:
+        return None
+    print(f"browser-harness: {_FACTORY_USE_SAID}", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + wait
+    while True:
+        if daemon_browser_ready():
+            return "ready", None
+        if time.monotonic() >= deadline:
+            return (
+                "not-found",
+                f"{_FACTORY_USE_SAID}, but Chrome did not connect within {int(wait)} s: in Factory Use > Settings > "
+                "Machines, allow Factory Use in Accessibility, or click Allow in Chrome",
+            )
+        time.sleep(0.5)
+
+
 def _google_chrome_root() -> Path:
     return Path.home() / "Library/Application Support/Google/Chrome"
 
@@ -151,8 +219,10 @@ def approve_remote_debugging() -> tuple[str, str | None]:
                 "chrome://inspect/#remote-debugging, then run `browser-harness mac-approve` again",
             )
 
+    # Every way osascript cannot click (untrusted, sandbox-denied, blocked on a
+    # consent prompt) hands the click to the Factory Use app when it is here.
     if _accessibility_trusted() is False:
-        return "accessibility-required", _ACCESSIBILITY_DETAIL
+        return _approve_via_factory_use() or ("accessibility-required", _ACCESSIBILITY_DETAIL)
 
     try:
         completed = subprocess.run(
@@ -164,12 +234,17 @@ def approve_remote_debugging() -> tuple[str, str | None]:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return "accessibility-required", _ACCESSIBILITY_DETAIL
+        return _approve_via_factory_use() or ("accessibility-required", _ACCESSIBILITY_DETAIL)
+    except PermissionError as exc:  # the sandbox may refuse to run osascript at all
+        return _approve_via_factory_use() or ("error", str(exc))
     except (OSError, subprocess.SubprocessError) as exc:
         return "error", str(exc)
 
     if completed.returncode != 0:
         detail = completed.stderr.strip() or "osascript failed"
+        if _sandbox_denied(detail):
+            if via := _approve_via_factory_use():
+                return via
         if "not authorized" in detail.lower() or "assistive" in detail.lower():
             return (
                 "accessibility-required",

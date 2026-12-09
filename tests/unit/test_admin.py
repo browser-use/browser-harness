@@ -2155,3 +2155,43 @@ def test_unreadable_profile_surfaces_once_instead_of_didnt_come_up(tmp_path, mon
         admin._ensure_daemon(wait=1)
     assert len(spawned) == 1
     assert "chrome://inspect" not in str(e.value)
+
+
+def test_local_approval_wait_in_the_factory_use_box_asks_the_app(tmp_path, monkeypatch, capsys):
+    """Inside Factory Use's sandbox nothing can press Allow: the connect path asks the app and keeps waiting."""
+    import json as _json
+    from browser_harness import macos
+    fu = tmp_path / "fu-node"
+    fu.mkdir()
+    monkeypatch.setenv("FU_DATA", str(fu))
+    monkeypatch.setenv("FU_CHAT", "c-7")
+    monkeypatch.setattr(admin.sys, "platform", "darwin")
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos, "_accessibility_trusted", lambda: False)
+    pid_file = tmp_path / "daemon.pid"
+    monkeypatch.setattr(admin.ipc, "pid_path", lambda name: pid_file)
+    monkeypatch.setattr(admin.ipc, "log_path", lambda name: tmp_path / "daemon.log")
+    monkeypatch.setattr(admin.ipc, "spawn_kwargs", lambda: {})
+    monkeypatch.setattr(admin, "_is_local_chrome_mode", lambda env: True)
+    monkeypatch.setattr(admin, "_daemon_wait_windows", lambda wait, local: (0.3, None))
+    monkeypatch.setattr(admin, "_parked_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_starting_daemon_pid", lambda name=None: None)
+    monkeypatch.setattr(admin, "_process_start_time", lambda pid: "start")
+    monkeypatch.setattr(admin, "_check_cdp_endpoint", lambda name, env: None)
+    monkeypatch.setattr(admin, "_cleanup_unattached_browser_launch", lambda launched: None)
+    monkeypatch.setattr(admin, "_log_tail", lambda name=None: "handshake-wait: click Allow")
+    clicked_at = time.monotonic() + 2.6  # the app presses Allow after the 2 s hint
+    monkeypatch.setattr(admin, "daemon_alive", lambda name=None: time.monotonic() > clicked_at)
+
+    class Waiting:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(admin.subprocess, "Popen", lambda *a, **k: Waiting())
+
+    admin._ensure_daemon()
+
+    assert "requested Allow from the Factory Use app" in capsys.readouterr().err
+    assert _json.loads((fu / "chrome-allow").read_text())["chat"] == "c-7"

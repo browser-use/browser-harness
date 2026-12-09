@@ -814,6 +814,11 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 endpoint = e.get("BU_CDP_WS") or e.get("BU_CDP_URL") or ""
                 on_this_mac = sys.platform == "darwin" and (local or urlparse(endpoint).hostname in ("127.0.0.1", "localhost", "::1"))
                 action = f"run `{approve_command}` in another shell or click Allow" if on_this_mac else "click Allow"
+                if on_this_mac:
+                    # Inside Factory Use's sandbox nothing here can press Allow: the app does, on this request.
+                    from .macos import _FACTORY_USE_SAID, request_allow_if_boxed
+                    if request_allow_if_boxed():
+                        action = f"{_FACTORY_USE_SAID}; waiting for it (or click Allow)"
                 if local:
                     print(f'browser-harness: Chrome is asking "Allow remote debugging?" — {action} to continue.', file=sys.stderr)
                 else:
