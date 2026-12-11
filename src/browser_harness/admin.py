@@ -791,7 +791,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
         approval_waiting = False
         pending_died = False
         auto_approve = local and _mac_auto_approve()
-        next_approve, last_status = 0.0, None
+        next_approve, reported = 0.0, set()
         while deadline is None or time.monotonic() < deadline:
             if daemon_alive(name):
                 _cleanup_unattached_browser_launch(launched_browser)
@@ -816,11 +816,14 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 from .macos import approve_remote_debugging
                 status, detail = approve_remote_debugging(name)
                 next_approve = time.monotonic() + _AUTO_APPROVE_EVERY
-                if status not in {"ready", "not-found", last_status} and detail:
+                if status not in {"ready", "not-found"} | reported and detail:
                     print(f"browser-harness: auto mac-approve {status}: {detail} "
                           f"(still waiting, retrying every {_AUTO_APPROVE_EVERY:g} s; or click Allow)", file=sys.stderr)
-                last_status = status
-            if not hinted and not auto_approve and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
+                    reported.add(status)
+            # With auto-approve on, still tell a human after a while: the sheet can be
+            # out of reach (e.g. Chrome on another Space, where System Events lists no windows).
+            hint_after = 10 if auto_approve else 2
+            if not hinted and time.monotonic() - spawned > hint_after and log_tail.startswith("handshake-wait"):
                 action = (
                     f"run `{_approve_command(name)}` in another shell or click Allow"
                     if sys.platform == "darwin"

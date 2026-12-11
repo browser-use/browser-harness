@@ -1383,6 +1383,18 @@ def test_ensure_daemon_waits_for_the_parked_daemon_instead_of_spawning(tmp_path,
     assert spawned == []
 
 
+def _bounded_polls(alive, limit=500):
+    """daemon_alive stand-in that fails the test instead of letting a wait with no deadline hang."""
+    polls = []
+
+    def daemon_alive(name=None):
+        polls.append(name)
+        if len(polls) > limit:
+            pytest.fail("ensure_daemon kept waiting after the click")
+        return alive()
+    return daemon_alive
+
+
 def test_ensure_daemon_clicks_allow_itself_on_macos(tmp_path, monkeypatch):
     """A single-shell agent is blocked inside ensure_daemon, so it cannot run
     mac-approve elsewhere: the wait loop must click the sheet itself."""
@@ -1394,7 +1406,7 @@ def test_ensure_daemon_clicks_allow_itself_on_macos(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_mod, "_is_local_chrome_mode", lambda env: True)
     monkeypatch.setattr(admin_mod, "_check_cdp_endpoint", lambda name, env: None)
     approved = []
-    monkeypatch.setattr(admin_mod, "daemon_alive", lambda name=None: bool(approved))
+    monkeypatch.setattr(admin_mod, "daemon_alive", _bounded_polls(lambda: bool(approved)))
     monkeypatch.setattr(macos, "approve_remote_debugging", lambda name=None: approved.append(name) or ("ready", None))
     monkeypatch.setattr(admin_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a sibling daemon"))
 
@@ -1422,7 +1434,7 @@ def test_ensure_daemon_keeps_clicking_until_its_own_daemon_connects(tmp_path, mo
         return status, None if status in {"ready", "not-found"} else "grant Accessibility"
 
     monkeypatch.setattr(macos, "approve_remote_debugging", approve)
-    monkeypatch.setattr(admin_mod, "daemon_alive", lambda name=None: len(calls) == len(statuses))
+    monkeypatch.setattr(admin_mod, "daemon_alive", _bounded_polls(lambda: len(calls) == len(statuses)))
     monkeypatch.setattr(admin_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a sibling daemon"))
 
     admin_mod.ensure_daemon()
