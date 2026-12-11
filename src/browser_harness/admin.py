@@ -657,6 +657,15 @@ def _approve_command(name=None):
     return "browser-harness mac-approve" if daemon_name == "default" else f"BU_NAME={daemon_name} browser-harness mac-approve"
 
 
+_AUTO_APPROVE_EVERY = 2.0  # seconds between mac-approve tries while a local daemon waits
+
+
+def _mac_auto_approve():
+    """Whether a waiting local command clicks Chrome's Allow sheet itself (macOS)."""
+    return sys.platform == "darwin" and (
+        os.environ.get("BH_MAC_AUTO_APPROVE", "1").strip().lower() not in {"0", "false", "no", "off"})
+
+
 def _launch_and_wait_for_browser(name=None):
     """Launch the browser in the background and wait up to 15 s for it to exist."""
     import sys
@@ -665,7 +674,11 @@ def _launch_and_wait_for_browser(name=None):
         raise RuntimeError(
             "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
         )
-    hint = f"click Allow or run `{_approve_command(name)}`" if sys.platform == "darwin" else "click Allow"
+    hint = (
+        "browser-harness tries to click Allow itself, or click it" if _mac_auto_approve()
+        else f"click Allow or run `{_approve_command(name)}`" if sys.platform == "darwin"
+        else "click Allow"
+    )
     print(f'browser-harness: Chrome isn\'t running — launching it in the background. If Chrome shows an "Allow remote debugging?" popup, {hint}.', file=sys.stderr)
     from .daemon import supported_browser_running
     boot_deadline = time.time() + 15
@@ -777,6 +790,8 @@ def _ensure_daemon(wait=None, name=None, env=None):
         hinted = not local
         approval_waiting = False
         pending_died = False
+        auto_approve = local and _mac_auto_approve()
+        next_approve, last_status = 0.0, None
         while deadline is None or time.monotonic() < deadline:
             if daemon_alive(name):
                 _cleanup_unattached_browser_launch(launched_browser)
@@ -792,15 +807,22 @@ def _ensure_daemon(wait=None, name=None, env=None):
             if local and not approval_waiting and log_tail.startswith("handshake-wait"):
                 approval_waiting = True
                 deadline = None if approval_wait is None else max(deadline, spawned + approval_wait)
-            if not hinted and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
-                daemon_name = name or NAME
-                approve_command = (
-                    "browser-harness mac-approve"
-                    if daemon_name == "default"
-                    else f"BU_NAME={daemon_name} browser-harness mac-approve"
-                )
+            if approval_waiting and auto_approve and time.monotonic() >= next_approve:
+                # The caller is blocked in this loop, so "run mac-approve in another
+                # shell" is impossible for a single-shell agent: run it from here.
+                # Keep trying until this daemon connects. "ready" may have pressed a
+                # stale sheet, the sheet can appear late on a cold launch, and the
+                # user may grant Accessibility while we wait.
+                from .macos import approve_remote_debugging
+                status, detail = approve_remote_debugging(name)
+                next_approve = time.monotonic() + _AUTO_APPROVE_EVERY
+                if status not in {"ready", "not-found", last_status} and detail:
+                    print(f"browser-harness: auto mac-approve {status}: {detail} "
+                          f"(still waiting, retrying every {_AUTO_APPROVE_EVERY:g} s; or click Allow)", file=sys.stderr)
+                last_status = status
+            if not hinted and not auto_approve and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
                 action = (
-                    f"run `{approve_command}` in another shell or click Allow"
+                    f"run `{_approve_command(name)}` in another shell or click Allow"
                     if sys.platform == "darwin"
                     else "click Allow"
                 )

@@ -36,32 +36,16 @@ If Chrome is running but remote debugging is not enabled, the harness opens:
 chrome://inspect/#remote-debugging
 ```
 
-On macOS, when local Chrome asks for remote-debugging permission, keep the
-original browser command running and call `mac-approve` in another shell/tool
-call. Preserve the exact daemon name: if the waiting command used
-`BU_NAME=r7k2`, run:
-
-```text
-BU_NAME=r7k2 browser-harness mac-approve
-```
-
-For the default daemon, omit the `BU_NAME` prefix. The original command resumes
-when the helper returns `ready`; do not rerun it. If the helper reports
-`accessibility-required`, ask the user once to grant the app launching
-browser-harness (for example Terminal or iTerm) access in System
-Settings > Privacy & Security > Accessibility, then call `mac-approve` once
-again. This is only for local Chrome; do not call it for `BU_CDP_URL`,
-`BU_CDP_WS`, or Browser Use Cloud.
-
-When the shell tool can yield a still-running process, use a short 3-5 second
-initial yield for the first local command, not a 30-second wait. If the command
-yields with the Allow hint, leave that exact process running, immediately call
-`browser-harness mac-approve` in a second tool call, then resume or poll the
-original process. With a named daemon, preserve its exact `BU_NAME` for the
-helper. Never start the browser command again. If the user clicks Allow first,
-the same handshake completes and the original command returning successfully
-is the agent's feedback; `mac-approve` also returns `ready` when the daemon is
-already connected.
+On macOS the waiting browser command clicks Chrome's "Allow remote debugging?"
+sheet itself, so a single-shell agent never has to background it or open a
+second shell. Run the command in the foreground and let it finish; do not rerun
+it. If the command prints `auto mac-approve accessibility-required`, ask the user
+once to grant the app launching browser-harness (for example Terminal or iTerm)
+access in System Settings > Privacy & Security > Accessibility; the waiting
+command keeps retrying and picks it up without a rerun. Set
+`BH_MAC_AUTO_APPROVE=0` to leave the click to a human or to a manual
+`browser-harness mac-approve` (same `BU_NAME` as the waiting command). This is
+only for local Chrome; `BU_CDP_URL`, `BU_CDP_WS` and Browser Use Cloud have no sheet.
 
 `mac-approve` is macOS-only. On Linux or Windows, keep the original browser
 command running and ask the user to click Allow if Chrome presents the approval
