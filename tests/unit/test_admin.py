@@ -1383,6 +1383,80 @@ def test_ensure_daemon_waits_for_the_parked_daemon_instead_of_spawning(tmp_path,
     assert spawned == []
 
 
+def _bounded_polls(alive, limit=500):
+    """daemon_alive stand-in that fails the test instead of letting a wait with no deadline hang."""
+    polls = []
+
+    def daemon_alive(name=None):
+        polls.append(name)
+        if len(polls) > limit:
+            pytest.fail("ensure_daemon kept waiting after the click")
+        return alive()
+    return daemon_alive
+
+
+def test_ensure_daemon_clicks_allow_itself_on_macos(tmp_path, monkeypatch):
+    """A single-shell agent is blocked inside ensure_daemon, so it cannot run
+    mac-approve elsewhere: the wait loop must click the sheet itself."""
+    from browser_harness import admin as admin_mod, macos
+
+    _park_daemon(tmp_path, monkeypatch, os.getpid())
+    monkeypatch.setenv("BH_MAC_AUTO_APPROVE", "1")
+    monkeypatch.setattr(admin_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(admin_mod, "_is_local_chrome_mode", lambda env: True)
+    monkeypatch.setattr(admin_mod, "_check_cdp_endpoint", lambda name, env: None)
+    approved = []
+    monkeypatch.setattr(admin_mod, "daemon_alive", _bounded_polls(lambda: bool(approved)))
+    monkeypatch.setattr(macos, "approve_remote_debugging", lambda name=None: approved.append(name) or ("ready", None))
+    monkeypatch.setattr(admin_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a sibling daemon"))
+
+    admin_mod.ensure_daemon(name="r7k2")  # no explicit wait: would block forever without the click
+    assert approved == ["r7k2"]  # the waiting daemon's own sheet, not the default daemon's
+
+
+def test_ensure_daemon_keeps_clicking_until_its_own_daemon_connects(tmp_path, monkeypatch, capsys):
+    """A late sheet (cold launch), a "ready" that pressed a stale sheet, and
+    Accessibility granted mid-wait must not end the auto-approve attempts."""
+    from browser_harness import admin as admin_mod, macos
+
+    _park_daemon(tmp_path, monkeypatch, os.getpid())
+    monkeypatch.setenv("BH_MAC_AUTO_APPROVE", "1")
+    monkeypatch.setattr(admin_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(admin_mod, "_AUTO_APPROVE_EVERY", 0)
+    monkeypatch.setattr(admin_mod, "_is_local_chrome_mode", lambda env: True)
+    monkeypatch.setattr(admin_mod, "_check_cdp_endpoint", lambda name, env: None)
+    statuses = ["not-found"] * 12 + ["ready", "accessibility-required", "accessibility-required", "ready"]
+    calls = []
+
+    def approve(name=None):
+        calls.append(name)
+        status = statuses[len(calls) - 1]
+        return status, None if status in {"ready", "not-found"} else "grant Accessibility"
+
+    monkeypatch.setattr(macos, "approve_remote_debugging", approve)
+    monkeypatch.setattr(admin_mod, "daemon_alive", _bounded_polls(lambda: len(calls) == len(statuses)))
+    monkeypatch.setattr(admin_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a sibling daemon"))
+
+    admin_mod.ensure_daemon()
+    assert len(calls) == len(statuses)
+    assert capsys.readouterr().err.count("accessibility-required") == 1
+
+
+def test_ensure_daemon_leaves_the_click_to_a_human_when_auto_approve_is_off(tmp_path, monkeypatch):
+    from browser_harness import admin as admin_mod, macos
+
+    _park_daemon(tmp_path, monkeypatch, os.getpid())
+    monkeypatch.setenv("BH_MAC_AUTO_APPROVE", "off")
+    monkeypatch.setattr(admin_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(admin_mod, "_is_local_chrome_mode", lambda env: True)
+    monkeypatch.setattr(admin_mod, "daemon_alive", lambda name=None: False)
+    monkeypatch.setattr(macos, "approve_remote_debugging", lambda name=None: pytest.fail("clicked with auto-approve off"))
+    monkeypatch.setattr(admin_mod.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a sibling daemon"))
+
+    with pytest.raises(RuntimeError, match="popup is still open"):
+        admin_mod.ensure_daemon(wait=0.3)
+
+
 def test_ensure_daemon_returns_when_the_parked_daemon_finishes(tmp_path, monkeypatch):
     """Clicking Allow completes the parked handshake; no new daemon needed."""
     from browser_harness import admin as admin_mod

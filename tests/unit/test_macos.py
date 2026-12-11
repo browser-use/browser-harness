@@ -17,7 +17,7 @@ def _enable_chrome_toggle(monkeypatch):
 
 
 def _no_ready_daemon(monkeypatch):
-    monkeypatch.setattr(macos, "daemon_browser_ready", lambda: False)
+    monkeypatch.setattr(macos, "daemon_browser_ready", lambda *_: False)
     monkeypatch.setattr(macos, "_accessibility_trusted", lambda: True)
 
 
@@ -72,7 +72,7 @@ def test_mac_approve_returns_not_found_without_a_prompt(monkeypatch):
 
 def test_mac_approve_returns_ready_without_running_osascript(monkeypatch):
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(macos, "daemon_browser_ready", lambda: True)
+    monkeypatch.setattr(macos, "daemon_browser_ready", lambda *_: True)
     monkeypatch.setattr(
         macos.subprocess,
         "run",
@@ -87,7 +87,7 @@ def test_mac_approve_detects_user_accepting_while_it_checks(monkeypatch):
     monkeypatch.setattr(macos, "_accessibility_trusted", lambda: True)
     _enable_chrome_toggle(monkeypatch)
     readiness = iter([False, True])
-    monkeypatch.setattr(macos, "daemon_browser_ready", lambda: next(readiness))
+    monkeypatch.setattr(macos, "daemon_browser_ready", lambda *_: next(readiness))
     monkeypatch.setattr(
         macos.subprocess,
         "run",
@@ -133,7 +133,7 @@ def test_mac_approve_is_unavailable_off_macos(monkeypatch):
 
 def test_mac_approve_reports_missing_accessibility_without_running_osascript(monkeypatch):
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(macos, "daemon_browser_ready", lambda: False)
+    monkeypatch.setattr(macos, "daemon_browser_ready", lambda *_: False)
     _enable_chrome_toggle(monkeypatch)
     monkeypatch.setattr(macos, "_accessibility_trusted", lambda: False)
     monkeypatch.setattr(macos.subprocess, "run", lambda *a, **k: pytest.fail("osascript must not run"))
