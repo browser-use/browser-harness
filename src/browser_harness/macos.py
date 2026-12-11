@@ -56,12 +56,7 @@ _APPLESCRIPT = r'''using terms from application "System Events"
             set r to (role of nodeRef as text)
             if r is "AXButton" then
                 set buttonCount of stateRec to (buttonCount of stateRec) + 1
-                set pos to position of nodeRef
-                set bx to item 1 of pos
-                if (bestRef of stateRec) is missing value or bx > (bestX of stateRec) then
-                    set bestX of stateRec to bx
-                    set bestRef of stateRec to nodeRef
-                end if
+                set lastRef of stateRec to nodeRef
             else if r is "AXStaticText" then
                 if (value of nodeRef as text) contains "URL" then
                     set mentionsUrl of stateRec to true
@@ -75,22 +70,26 @@ _APPLESCRIPT = r'''using terms from application "System Events"
         end try
     end scanApprovalSheet
 
-    on clickRightmostButton(sheetRef)
+    on clickLastButton(sheetRef)
         -- Locale-independent fallback: the sheet title and button titles are
         -- localized (e.g. Russian), so name matching cannot find them.
         -- Identify the prompt structurally before pressing anything: this
         -- dialog has exactly three buttons and its body copy mentions URL
         -- access ("any URL" in English, "URL" survives most localizations).
-        -- Fail closed on anything else. In a macOS alert sheet the default
-        -- action is the rightmost button, whatever the UI language.
-        set stateRec to {bestRef:missing value, bestX:0, buttonCount:0, mentionsUrl:false}
+        -- Fail closed on anything else. Allow is the last button in the
+        -- accessibility tree (disable in settings, cancel, allow): logical
+        -- order, so it holds for right-to-left layouts, unlike screen position.
+        -- The sheet exposes no AXDefaultButton and no DOM id to use instead.
+        set stateRec to {lastRef:missing value, buttonCount:0, mentionsUrl:false}
         my scanApprovalSheet(sheetRef, stateRec)
-        if (buttonCount of stateRec) is 3 and (mentionsUrl of stateRec) and (bestRef of stateRec) is not missing value then
-            perform action "AXPress" of (bestRef of stateRec)
-            return true
+        if (buttonCount of stateRec) is 3 and (mentionsUrl of stateRec) and (lastRef of stateRec) is not missing value then
+            try
+                perform action "AXPress" of (lastRef of stateRec)
+                return true
+            end try
         end if
         return false
-    end clickRightmostButton
+    end clickLastButton
 end using terms from
 
 set resultText to "not-found"
@@ -108,7 +107,7 @@ tell application "System Events"
                                     set resultText to "ready"
                                     exit repeat
                                 end if
-                            else if my clickRightmostButton(s) then
+                            else if my clickLastButton(s) then
                                 set resultText to "ready"
                                 exit repeat
                             end if
