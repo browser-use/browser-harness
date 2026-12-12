@@ -67,6 +67,7 @@ The browser is usually already connected. Read one of these only when it is not,
 If you get stuck on a browser mechanic, check https://github.com/browser-use/browser-harness/tree/main/interaction-skills.
 
 - connection.md
+- clipboard.md
 - cookies.md
 - cross-origin-iframes.md
 - dialogs.md
