@@ -205,6 +205,13 @@ def goto_url(url):
 # long for one (a slow server's body), then raises; calling it again retries.
 PAGE_INFO_ROOT_WAIT_S = 5.0
 _PAGE_INFO_JS = "(()=>{const d=document.documentElement;return d&&JSON.stringify({url:location.href,title:document.title,w:innerWidth,h:innerHeight,sx:scrollX,sy:scrollY,pw:d.scrollWidth,ph:d.scrollHeight})})()"
+# A navigation can tear down the execution context between the dialog check and
+# the evaluate: wait for the new document instead of surfacing it as an error.
+_PAGE_INFO_NAVIGATING_ERRORS = (
+    "Execution context was destroyed",
+    "Cannot find context with specified id",
+    "Inspected target navigated or closed",
+)
 
 def page_info():
     """{url, title, w, h, sx, sy, pw, ph} — viewport + scroll + page size.
@@ -221,7 +228,12 @@ def page_info():
         dialog = _send({"meta": "pending_dialog"}).get("dialog")
         if dialog:
             return {"dialog": dialog}
-        raw = _runtime_evaluate(_PAGE_INFO_JS)
+        try:
+            raw = _runtime_evaluate(_PAGE_INFO_JS)
+        except RuntimeError as e:
+            if not any(reason in str(e) for reason in _PAGE_INFO_NAVIGATING_ERRORS):
+                raise
+            raw = None
         if raw:
             return json.loads(raw)
         if time.monotonic() >= deadline:

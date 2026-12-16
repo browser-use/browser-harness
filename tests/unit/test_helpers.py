@@ -172,6 +172,30 @@ def test_page_info_returns_a_dialog_opened_while_it_waits():
         assert helpers.page_info() == {"dialog": {"type": "alert", "message": "hi"}}
 
 
+def test_page_info_waits_when_navigation_destroys_execution_context():
+    info = '{"url":"https://example.com/","title":"","w":800,"h":600,"sx":0,"sy":0,"pw":800,"ph":1200}'
+    results = [RuntimeError("Execution context was destroyed."), RuntimeError("Cannot find context with specified id"), info]
+
+    def fake_evaluate(*args, **kwargs):
+        value = results.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    with patch("browser_harness.helpers._send", return_value={"dialog": None}), \
+         patch("browser_harness.helpers._runtime_evaluate", side_effect=fake_evaluate), \
+         patch("browser_harness.helpers.time.sleep"):
+        assert helpers.page_info()["ph"] == 1200
+    assert results == []
+
+
+def test_page_info_does_not_retry_non_navigation_errors():
+    with patch("browser_harness.helpers._send", return_value={"dialog": None}), \
+         patch("browser_harness.helpers._runtime_evaluate", side_effect=RuntimeError("ReferenceError: x is not defined")):
+        with pytest.raises(RuntimeError, match="ReferenceError"):
+            helpers.page_info()
+
+
 def test_page_info_raises_clearly_when_html_never_arrives(monkeypatch):
     monkeypatch.setattr(helpers, "PAGE_INFO_ROOT_WAIT_S", 0)
     fake_send, fake_cdp, _ = _page_info_fakes([None])
