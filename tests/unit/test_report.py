@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+import time
 from unittest.mock import patch
 
 import pytest
@@ -140,32 +141,61 @@ def test_success_must_be_a_bool(sent):
     assert sent == []
 
 
+def _off(why):
+    return report.OFF.format(why=why)
+
+
 @pytest.mark.parametrize("env", TELEMETRY_OFF)
 def test_run_reports_send_nothing_with_telemetry_off(sent, monkeypatch, env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert report.report_run(True) == report.OFF
+    assert report.report_run(True).startswith("Not sent: telemetry is off (")
     assert sent == []
 
 
 @pytest.mark.parametrize("env", TELEMETRY_OFF)
-def test_feedback_sends_with_telemetry_off_under_a_process_id(sent, monkeypatch, env):
-    install_id = telemetry._install_id()
+def test_feedback_makes_no_network_call_with_telemetry_off(sent, monkeypatch, capsys, env):
+    spawned = []
+    monkeypatch.setattr(telemetry, "post_detached", REAL_POST_DETACHED)  # the real sender, its Popen recorded
+    monkeypatch.setattr(telemetry.subprocess, "Popen", lambda *a, **k: spawned.append(a) or pytest.fail("spawned"))
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    assert report.report_issue("goto_url hangs").startswith("Not sent: telemetry is off (")
+    with patch.object(sys, "stdin", io.StringIO("")):
+        assert report.run_feedback_cli(["docs", "are", "wrong"]) == 1
+    assert capsys.readouterr().err.startswith("Not sent: telemetry is off (")
+    assert spawned == [] and sent == []
+
+
+@pytest.mark.parametrize(
+    "env,why",
+    [
+        ({"BH_TELEMETRY": "0"}, "BH_TELEMETRY=0"),
+        ({"BROWSER_HARNESS_TELEMETRY": "off"}, "BROWSER_HARNESS_TELEMETRY=off"),
+        ({"ANONYMIZED_TELEMETRY": "false"}, "ANONYMIZED_TELEMETRY=false"),
+        ({"ANONYMIZED_TELEMETRY": "n"}, "ANONYMIZED_TELEMETRY=n"),
+    ],
+)
+def test_not_sent_names_the_switch_that_turned_telemetry_off(sent, monkeypatch, env, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert report.report_issue("x") == report.report_run(True) == f"Not sent: telemetry is off ({why}). Nothing left this machine."
+    assert sent == []
+
+
+def test_telemetry_disable_config_stops_run_reports_and_feedback(sent):
+    telemetry.set_enabled(False)
+    assert report.report_run(True) == _off("`browser-harness telemetry disable`")
+    assert report.report_issue("wrong docs", "docs") == _off("`browser-harness telemetry disable`")
+    assert sent == []
+
+
+def test_report_issue_sends_under_the_install_id_with_telemetry_on(sent):
     assert report.report_issue("goto_url hangs") == report.SENT_ISSUE
     with patch.object(sys, "stdin", io.StringIO("")):
         assert report.run_feedback_cli(["docs", "are", "wrong"]) == 0
     assert [p["event"] for p, _ in sent] == ["library_feedback", "library_feedback"]
-    assert {p["distinct_id"] for p, _ in sent} == {report._PROCESS_ID}
-    assert report._PROCESS_ID != install_id
-
-
-def test_telemetry_disable_config_stops_run_reports_not_feedback(sent):
-    telemetry.set_enabled(False)
-    assert report.report_run(True) == report.OFF
-    assert report.report_issue("wrong docs", "docs") == report.SENT_ISSUE
-    assert [p["event"] for p, _ in sent] == ["library_feedback"]
+    assert {p["distinct_id"] for p, _ in sent} == {telemetry._install_id()}
 
 
 @pytest.mark.parametrize("value", ["1", "true", "Yes", "y", "on"])
@@ -266,7 +296,7 @@ def test_cli_feedback_usage_names_the_wrapping_cli(sent, monkeypatch, capsys):
     with patch.object(sys, "stdin", io.StringIO("")):
         assert report.run_feedback_cli([]) == 2
     assert capsys.readouterr().err.startswith('usage: browser-use feedback "what happened"')
-    monkeypatch.setenv("BH_TELEMETRY", "0")
+    telemetry.set_enabled(False)
     assert "`browser-use telemetry disable`" in report.report_run(True)
     assert sent == []
 
@@ -315,11 +345,11 @@ def test_library_events_never_go_through_the_sink(sent, monkeypatch):
     assert via_sink == [] and [p["event"] for p, _ in sent] == ["library_judgement", "library_feedback"]
 
 
-def test_an_embedding_clis_consent_gates_run_reports_not_feedback(sent):
+def test_an_embedding_clis_consent_gates_run_reports_and_feedback(sent):
     telemetry.set_sink(lambda payload: pytest.fail("not via the sink"), enabled=lambda: False)
-    assert report.report_run(True) == report.OFF
-    assert report.report_issue("x") == report.SENT_ISSUE
-    assert [p["event"] for p, _ in sent] == ["library_feedback"]
+    assert report.report_run(True) == _off("the embedding CLI's telemetry setting")
+    assert report.report_issue("x") == _off("the embedding CLI's telemetry setting")
+    assert sent == []
 
 
 def test_detached_sender_posts_to_the_library_host(monkeypatch):
@@ -335,6 +365,53 @@ def test_detached_sender_posts_to_the_library_host(monkeypatch):
         report._send("library_feedback", {"message": "m"})
     assert jobs[0]["url"] == "https://eu.i.posthog.com/i/v0/e/"
     assert jobs[0]["payload"]["api_key"] == report.LIBRARY_POSTHOG_KEY
+
+
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_never_leave_by_the_detached_sender_or_the_sink(monkeypatch):
+    # The test fakes Popen, so the real sender starts no process and makes no request.
+    monkeypatch.setattr(telemetry, "post_detached", REAL_POST_DETACHED)
+    body = "kR7_-" * 8 + "Qw2"
+    secrets = {
+        f"bu_{body}": "bu_***",
+        f"bu_eu_{body}_kR7_-k": "bu_***",
+        f"bucdp_{body}": "bucdp_***",
+        f"whsec_{body}": "whsec_***",
+        f"eyJ{body}.eyJ{body}.{body}": "eyJ***",
+    }
+    texts = [f"key%3D{secret} rejected" for secret in secrets]
+    via_sink = []
+    with patch.object(telemetry.subprocess, "Popen") as popen:
+        report._send("library_feedback", {"message": texts[0], "nested": {"list": texts[1:], texts[2]: 1}})
+        telemetry.set_sink(via_sink.append, enabled=lambda: True)
+        telemetry.capture_cli_event(action="error", command="exec", error_message=" ".join(texts))
+    for sent in (popen.return_value.stdin.write.call_args.args[0].decode(), json.dumps(via_sink)):
+        assert body not in sent
+        assert all(f"key%3D{masked} rejected" in sent for masked in secrets.values())
+    assert report.scrub("x" * 280 + texts[3], 300) == "x" * 280 + "key%3Dwhsec_*** reje"
+    assert telemetry._safe_properties({"task": "x" * 85 + texts[0]})["task"] == "x" * 85 + "key%3Dbu_*** rejected"
+    assert report.scrub("9" * 19230 + " " + texts[0], 300) == "<number> key%3Dbu_*** rejected"
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+    for shortest, masked in (
+        ("bu_" + "a" * 33, "bu_***"),
+        ("bucdp_" + "a" * 33, "bucdp_***"),
+        ("whsec_" + "a" * 32, "whsec_***"),
+        ("whsec_" + "a+/=%2B" * 4 + "abcd", "whsec_***"),
+        ("eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa", "eyJ***"),
+        ("session_eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa", "session_eyJ***"),
+        ("request_id_123.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa", "request_id_123.eyJ***"),
+    ):
+        short = shortest.replace("a", "", 1)
+        assert (telemetry.scrub_secrets(f"x {shortest}"), telemetry.scrub_secrets(short)) == (f"x {masked}", short)
+    assert telemetry.scrub_secrets("eyJ" + "a" * 300 + ".eyJaaaaaaaa.aaaaaaaa") == "eyJ***"
+    assert telemetry.scrub_secrets("eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa") == "eyJ***"
+    key_then_jwt = "key%3Dbu_" + "a" * 43 + ".eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa"
+    assert telemetry.scrub_secrets(key_then_jwt) == "key%3Dbu_***.eyJ***"
+    assert telemetry.scrub_secrets("eyJhbGcibu_" + "a" * 33 + ".eyJaaaaaaaa.aaaaaaaa") == "eyJ***"
+    start = time.perf_counter()
+    telemetry.scrub_secrets("eyJ" * 100_000)
+    assert time.perf_counter() - start < 1
 
 
 def test_library_events_name_the_embedding_client(sent, monkeypatch):
