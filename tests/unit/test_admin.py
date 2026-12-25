@@ -5,6 +5,7 @@ import time
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from types import SimpleNamespace
@@ -846,9 +847,15 @@ def test_start_remote_daemon_stops_created_browser_when_daemon_start_is_interrup
 
 @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
 def test_stop_cloud_browser_swallows_baseexception_from_stop_request(monkeypatch, exc_type):
-    monkeypatch.setattr(admin, "_browser_use", lambda *args, **kwargs: (_ for _ in ()).throw(exc_type()))
+    delays = []
+    stop = Mock(side_effect=exc_type)
+    monkeypatch.setattr(admin, "_browser_use", stop)
+    monkeypatch.setattr(admin, "time", SimpleNamespace(sleep=delays.append))
 
-    admin._stop_cloud_browser("browser-123")
+    assert admin._stop_cloud_browser("browser-123") is False
+    assert stop.call_count == 3
+    assert delays == [0.5, 1.0]
+
 
 def test_start_remote_daemon_does_not_stop_created_browser_on_success(monkeypatch):
     calls = []
