@@ -124,7 +124,7 @@ def live(tmp_path):
         pytest.fail(f"Chrome ({CHROME}) wrote no DevToolsActivePort in 10 s")
     port, ws_path = port_file.read_text().split()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     runtime = tmp_path  # conftest points this process's runtime dir here too, so admin.* sees these daemons
     env = {
         **os.environ, "PYTHONPATH": SRC, "BU_CDP_URL": f"http://127.0.0.1:{port}", "BU_NAME": "denyprobe",
