@@ -944,6 +944,10 @@ class Daemon:
             timeout=2,
         )))
 
+    def _has_multiple_pages(self):
+        pages = (info for info in self.info.values() if info.get("type") == "page" and is_real_page(info))
+        return next(pages, None) is not None and next(pages, None) is not None
+
     async def _release(self, key, o, how="idle"):
         """idle (OWNER_IDLE): the owner's current tab is left alone; its other tabs are given
         back, detached and left open, unmarked ones with a clean title.
@@ -955,8 +959,7 @@ class Daemon:
             if tid == o.current and how == "idle":
                 continue
             close = how == "done" or (os.environ.get("BH_CLOSE_IDLE_TABS") == "1" and tid != o.current)
-            last = sum(i.get("type") == "page" and is_real_page(i) for i in self.info.values()) <= 1
-            closed = close and tid in o.created and tid not in o.marks and not last
+            closed = close and tid in o.created and tid not in o.marks and self._has_multiple_pages()
             if closed:
                 await _silent(self.cdp.send_raw("Target.closeTarget", {"targetId": tid}))
                 self.info.pop(tid, None)
