@@ -9,6 +9,7 @@ import json
 import math
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -621,19 +622,20 @@ def write_composition(path: Path, composition: dict[str, Any]) -> None:
     path.write_text(f"window.COMPOSITION = {body};\n", encoding="utf-8")
 
 
+def _read_events(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+    # Summary and reveal must use the same physical JSONL line numbers.
+    try:
+        with path.open(encoding="utf-8") as lines:
+            for source_line, line in enumerate(lines, 1):
+                if line.strip():
+                    yield source_line, json.loads(line)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BriefError(f"cannot read {path}: {exc}") from exc
+
+
 def load_revealed_text(events_path: Path) -> dict[int, str]:
     revealed: dict[int, str] = {}
-    try:
-        lines = events_path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise BriefError(f"cannot read {events_path}: {exc}") from exc
-    for source_line, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise BriefError(f"cannot read {events_path}: {exc}") from exc
+    for source_line, event in _read_events(events_path):
         if event.get("helper") in TYPE_HELPERS and event.get("input") != "password":
             text = event.get("text")
             if text is not None:
@@ -671,13 +673,7 @@ def init_recording(recording: Path, require_explicit: bool = False) -> int:
 
     shutil.copy2(TEMPLATE, recording / "video.html")
     events = []
-    for source_line, line in enumerate(events_path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            raw = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise BriefError(f"cannot read {events_path}: {exc}") from exc
+    for source_line, raw in _read_events(events_path):
         if not raw.get("frame"):
             continue
         events.append(
