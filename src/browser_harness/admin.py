@@ -695,7 +695,9 @@ def _ensure_daemon(wait=None, name=None, env=None):
             try:
                 s, token = ipc.connect(name or NAME, timeout=3.0)
                 try:
-                    resp = ipc.request(s, token, {"method": "Target.getTargets", "params": {}, "owner": ipc.owner()})
+                    # Skip serializing every tab. Retry unfiltered for endpoints without TargetFilter.
+                    params = {} if last else {"filter": [{"exclude": True}]}
+                    resp = ipc.request(s, token, {"method": "Target.getTargets", "params": params, "owner": ipc.owner()})
                 finally:
                     s.close()
             except Exception:
