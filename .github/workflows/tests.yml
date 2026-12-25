@@ -20,10 +20,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: python -m pip install -e . pytest==8.3.5
+        run: python -m pip install -e . pytest==8.3.5 pytest-xdist==3.8.0
       # ubuntu-latest ships google-chrome, so the live BH_CDP_DENY probes run too.
       - name: Unit and integration tests
         # The runner's `chromium` is a snap shim that cannot use a /tmp profile; the live tests need real Chrome.
         env:
           BH_TEST_CHROME: google-chrome
-        run: python -m pytest tests -q
+        run: python -m pytest tests -q -n 2 --dist loadfile
