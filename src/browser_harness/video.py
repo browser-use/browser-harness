@@ -110,7 +110,11 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def file_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(64 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def load_composition(path: Path) -> dict[str, Any]:
