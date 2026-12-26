@@ -78,7 +78,7 @@ both; `BROWSER_USE_ZDR=1` sends them without their texts. See the 0.1.14 entry i
 ### Claude Code
 
 ```bash
-claude mcp add browser-harness \
+claude mcp add browser-harness -- \
   uvx --from 'browser-harness[mcp]' browser-harness-mcp
 ```
 
