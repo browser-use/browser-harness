@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import time
 
 from browser_harness import helpers, recorder
 
@@ -109,3 +111,75 @@ def test_each_owner_has_its_own_active_recording(tmp_path, monkeypatch):
         markers[owner] = recorder._marker().name
 
     assert markers == {"agent-a": ".active-default-agent-a", "agent b/..": ".active-default-agent_b___", None: ".active-default"}
+
+
+def test_auto_is_stale_tracks_events_jsonl_when_frames_are_dropped(tmp_path, monkeypatch):
+    """Auto-recording staleness follows events.jsonl, not only JPG frames (#833)."""
+    monkeypatch.setenv("BH_RECORD_IDLE", "60")
+    rec_dir = tmp_path / "session-1"
+    rec_dir.mkdir()
+    (rec_dir / "meta.json").write_text(json.dumps({"auto": True}), encoding="utf-8")
+
+    # Fresh auto-recording with neither events nor frames is not stale.
+    assert recorder._auto_is_stale(rec_dir) is False
+
+    # Dropped-frame-only recording (no JPGs) becomes stale once events.jsonl ages past the gap.
+    events = rec_dir / "events.jsonl"
+    events.write_text(json.dumps({"helper": "click_at_xy", "frame_error": "Timeout"}) + "\n", encoding="utf-8")
+    stale_ts = time.time() - 120
+    os.utime(events, (stale_ts, stale_ts))
+    assert recorder._auto_is_stale(rec_dir) is True
+
+    # An older successful JPG must not roll over a recording whose latest dropped-frame action is fresh.
+    frame = rec_dir / "0001.jpg"
+    frame.write_bytes(b"jpeg-bytes")
+    os.utime(frame, (stale_ts, stale_ts))
+    fresh_ts = time.time()
+    os.utime(events, (fresh_ts, fresh_ts))
+    assert recorder._auto_is_stale(rec_dir) is False
+
+    # Explicit recordings never auto-roll even when events.jsonl is stale.
+    (rec_dir / "meta.json").write_text(json.dumps({"auto": False}), encoding="utf-8")
+    os.utime(events, (stale_ts, stale_ts))
+    assert recorder._auto_is_stale(rec_dir) is False
+
+
+def test_auto_is_stale_falls_back_to_jpg_mtime_without_events_jsonl(tmp_path, monkeypatch):
+    """Older or incomplete recordings without events.jsonl still fall back to JPG mtime."""
+    monkeypatch.setenv("BH_RECORD_IDLE", "60")
+    rec_dir = tmp_path / "session-legacy"
+    rec_dir.mkdir()
+    (rec_dir / "meta.json").write_text(json.dumps({"auto": True}), encoding="utf-8")
+    frame = rec_dir / "0001.jpg"
+    frame.write_bytes(b"jpeg-bytes")
+
+    assert recorder._auto_is_stale(rec_dir) is False
+
+    stale_ts = time.time() - 120
+    os.utime(frame, (stale_ts, stale_ts))
+    assert recorder._auto_is_stale(rec_dir) is True
+
+
+def test_observe_rolls_over_stale_frameless_auto_recording(tmp_path, monkeypatch):
+    """observe() starts a new auto-recording after idle gap even when prior actions dropped frames."""
+    monkeypatch.setattr(recorder, "_recordings_root", lambda: tmp_path)
+    monkeypatch.setattr(recorder, "_SETTLE_SECONDS", 0)
+    monkeypatch.setenv("BH_RECORD", "1")
+    monkeypatch.setenv("BH_RECORD_IDLE", "60")
+    monkeypatch.setattr(helpers, "cdp", _FakeCDP(error=RuntimeError("no frame")))
+    monkeypatch.setattr(helpers, "js", lambda expression: {})
+
+    recorder.observe("click_at_xy", (10, 20), {})
+    first_dir = recorder.recording_dir()
+    assert first_dir is not None
+    assert not list(tmp_path.glob(f"{os.path.basename(first_dir)}/*.jpg"))
+
+    # Age events.jsonl past the idle gap and trigger another action -> must roll over.
+    stale_ts = time.time() - 120
+    os.utime(os.path.join(first_dir, "events.jsonl"), (stale_ts, stale_ts))
+    recorder.observe("click_at_xy", (30, 40), {})
+    second_dir = recorder.recording_dir()
+    assert second_dir is not None
+    assert second_dir != first_dir
+    assert len(_events(tmp_path / os.path.basename(first_dir))) == 1
+    assert len(_events(tmp_path / os.path.basename(second_dir))) == 1
