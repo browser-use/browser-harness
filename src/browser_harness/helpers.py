@@ -272,7 +272,7 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
     submit buttons disabled. This helper focuses the element, clears it, types via real
     key events, then fires synthetic input+change events so the framework sees the update.
 
-    Raises RuntimeError if the element is not found. Pass timeout>0 to wait for
+    Raises RuntimeError if the element is missing or cannot receive focus. Pass timeout>0 to wait for
     late-rendered elements (e.g. after a route change) before typing.
     """
     if timeout > 0:
@@ -280,10 +280,12 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
             raise RuntimeError(f"fill_input: element not found: {selector!r}")
     focused = js(
         f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
-        f"if(!e)return false;e.focus();return true;}})()"
+        "if(!e)return null;e.focus();return document.activeElement===e;})()"
     )
-    if not focused:
+    if focused is None:
         raise RuntimeError(f"fill_input: element not found: {selector!r}")
+    if not focused:
+        raise RuntimeError(f"fill_input: could not focus element: {selector!r}")
     if clear_first:
         # Dispatch select-all directly — NOT via press_key, which always emits a
         # `char` event for single-char keys. With Ctrl/Cmd held, that `char`
