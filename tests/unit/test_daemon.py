@@ -417,7 +417,7 @@ def test_switch_tab_takes_a_free_tab_in_the_background():
     assert r["target_id"] == "person-tab" and d.tab_owner == {"person-tab": "a"}
     assert d.cdp.sent("Target.activateTarget") == []
     enabled = {m for m, _p, s in d.cdp.calls if s == r["session_id"] and m.endswith(".enable")}
-    assert enabled == {"Page.enable", "DOM.enable", "Runtime.enable", "Network.enable"}
+    assert enabled == {"Page.enable", "DOM.enable", "Network.enable"}
 
 
 def test_switch_tab_activates_only_when_asked():
@@ -1289,7 +1289,7 @@ def test_only_the_current_tab_streams_network_events():
     assert d.owners["a"].current == "tab-1"
 
 
-def test_enable_default_domains_runs_four_enables_in_parallel():
+def test_enable_default_domains_runs_three_enables_in_parallel():
     class _Probe(_Browser):
         def __init__(self):
             super().__init__()
@@ -1312,7 +1312,7 @@ def test_enable_default_domains_runs_four_enables_in_parallel():
         d.cdp.release.set()
         await task
         return d.cdp.peak
-    assert asyncio.run(go()) == 5  # 4 enables + Target.setAutoAttach
+    assert asyncio.run(go()) == 4  # 3 enables + Target.setAutoAttach
 
 
 def test_local_handshake_retries_an_immediate_403_then_connects(monkeypatch):
@@ -1378,7 +1378,7 @@ def test_enable_default_domains_swallows_errors_per_domain():
 
     asyncio.run(d._enable_default_domains("s"))
 
-    assert [m for m, _p, _s in d.cdp.calls] == ["Page.enable", "DOM.enable", "Runtime.enable", "Network.enable", "Target.setAutoAttach"]
+    assert [m for m, _p, _s in d.cdp.calls] == ["Page.enable", "DOM.enable", "Network.enable", "Target.setAutoAttach"]
 
 
 def test_close_inspect_tabs_only_when_the_harness_opened_one(monkeypatch, tmp_path):
