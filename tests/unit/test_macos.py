@@ -104,7 +104,7 @@ def test_mac_approve_cli_treats_ready_as_success(monkeypatch, capsys):
     assert capsys.readouterr().out == "ready\n"
 
 
-def test_mac_approve_maps_pending_accessibility_consent_to_guidance(monkeypatch):
+def test_mac_approve_reports_osascript_timeout_separately(monkeypatch):
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     _no_ready_daemon(monkeypatch)
     _enable_chrome_toggle(monkeypatch)
@@ -112,14 +112,15 @@ def test_mac_approve_maps_pending_accessibility_consent_to_guidance(monkeypatch)
         macos.subprocess,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            macos.subprocess.TimeoutExpired(["osascript"], 5)
+            macos.subprocess.TimeoutExpired(["osascript"], kwargs["timeout"])
         ),
     )
 
     status, detail = macos.approve_remote_debugging()
 
-    assert status == "accessibility-required"
-    assert "Accessibility" in detail
+    assert status == "timeout"
+    assert "timed out" in detail
+    assert "Accessibility" not in detail
 
 
 def test_mac_approve_is_unavailable_off_macos(monkeypatch):

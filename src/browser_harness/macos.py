@@ -112,6 +112,7 @@ _ACCESSIBILITY_DETAIL = (
     "allow the app launching browser-harness (for example Terminal, iTerm, or Codex) "
     "in System Settings > Privacy & Security > Accessibility"
 )
+_APPLESCRIPT_TIMEOUT_SECONDS = 30
 
 
 def _google_chrome_root() -> Path:
@@ -152,11 +153,15 @@ def approve_remote_debugging() -> tuple[str, str | None]:
             input=_APPLESCRIPT,
             text=True,
             capture_output=True,
-            timeout=5,
+            timeout=_APPLESCRIPT_TIMEOUT_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return "accessibility-required", _ACCESSIBILITY_DETAIL
+        return (
+            "timeout",
+            f"osascript timed out after {_APPLESCRIPT_TIMEOUT_SECONDS} seconds; "
+            "retry when the browser's Allow remote debugging sheet is visible",
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         return "error", str(exc)
 
