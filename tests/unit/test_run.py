@@ -86,6 +86,41 @@ def test_cloud_bootstrap_on_headless_server(monkeypatch):
     mock_start.assert_called_once()
 
 
+def _autospawn_call(monkeypatch, timeout):
+    monkeypatch.setenv("BROWSER_USE_API_KEY", "test-key")
+    monkeypatch.setenv("BU_AUTOSPAWN", "1")
+    if timeout is None:
+        monkeypatch.delenv("BU_BROWSER_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("BU_BROWSER_TIMEOUT", timeout)
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("sys.stdin", StringIO("x = 1")), \
+         patch("browser_harness.run.daemon_alive", return_value=False), \
+         patch("browser_harness.run._local_chrome_listening", return_value=False), \
+         patch("browser_harness.run.start_remote_daemon") as mock_start, \
+         patch("browser_harness.run.ensure_daemon"), \
+         patch("browser_harness.run.print_update_banner"):
+        run.main()
+    mock_start.assert_called_once()
+    return mock_start.call_args
+
+
+def test_cloud_bootstrap_forwards_bu_browser_timeout(monkeypatch):
+    """BU_BROWSER_TIMEOUT caps the autospawned cloud browser server-side, so a daemon
+    that never shuts down stops billing at the cap instead of the API default (60 min)."""
+    assert _autospawn_call(monkeypatch, "10").kwargs == {"timeout": 10}
+
+
+def test_cloud_bootstrap_without_timeout_keeps_api_default(monkeypatch):
+    assert _autospawn_call(monkeypatch, None).kwargs == {}
+
+
+def test_cloud_bootstrap_ignores_invalid_timeout(monkeypatch, capsys):
+    for bad in ("0", "241", "1.5", "ten"):
+        assert _autospawn_call(monkeypatch, bad).kwargs == {}
+        assert "ignoring BU_BROWSER_TIMEOUT" in capsys.readouterr().err
+
+
 def test_explicit_bu_cdp_url_blocks_cloud_bootstrap(monkeypatch):
     """BU_CDP_URL is documented to override local Chrome discovery (install.md:58-59),
     so it must also block cloud auto-bootstrap. Otherwise start_remote_daemon would
