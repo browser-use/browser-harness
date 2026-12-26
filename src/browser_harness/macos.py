@@ -128,12 +128,12 @@ def _any_toggle_enabled() -> bool:
     return bool(remote_debugging_toggle_profiles())
 
 
-def approve_remote_debugging() -> tuple[str, str | None]:
+def approve_remote_debugging(name: str | None = None) -> tuple[str, str | None]:
     """Click Chrome's exact per-connection Allow sheet without activating Chrome."""
     if platform.system() != "Darwin":
         return "unsupported", "mac-approve is only available on macOS"
 
-    if daemon_browser_ready():
+    if daemon_browser_ready(name):
         return "ready", None
 
     if not _any_toggle_enabled():
@@ -174,7 +174,7 @@ def approve_remote_debugging() -> tuple[str, str | None]:
         return "ready", None
     if status == "not-found":
         # The user may have accepted the sheet while AppleScript was looking.
-        if daemon_browser_ready():
+        if daemon_browser_ready(name):
             return "ready", None
         return (
             "not-found",
