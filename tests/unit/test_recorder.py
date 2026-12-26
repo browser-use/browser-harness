@@ -1,5 +1,10 @@
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, current_thread
+
+import pytest
 
 from browser_harness import helpers, recorder
 
@@ -109,3 +114,39 @@ def test_each_owner_has_its_own_active_recording(tmp_path, monkeypatch):
         markers[owner] = recorder._marker().name
 
     assert markers == {"agent-a": ".active-default-agent-a", "agent b/..": ".active-default-agent_b___", None: ".active-default"}
+
+
+@pytest.mark.parametrize("automatic,prefix", [(True, "session"), (False, "rec")])
+def test_same_second_recordings_have_distinct_directories(tmp_path, monkeypatch, automatic, prefix):
+    monkeypatch.setenv("BH_RECORD", "1")
+    monkeypatch.setattr(recorder, "_recordings_root", lambda: tmp_path)
+    monkeypatch.setattr(recorder.ipc, "owner", lambda: current_thread().name)
+    monkeypatch.setattr(recorder.time, "strftime", lambda pattern: pattern.split("-%")[0] + "-20300101-120000")
+    monkeypatch.setattr(recorder, "_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(helpers, "js", lambda expression: {})
+    monkeypatch.setattr(helpers, "cdp", _screenshot_ok())
+    first = tmp_path / f"{prefix}-20300101-120000"
+    both_ready = Barrier(2, timeout=5)
+    mkdir = Path.mkdir
+
+    def synchronized_mkdir(path, *args, **kwargs):
+        if path == first:
+            both_ready.wait()
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", synchronized_mkdir)
+
+    def record():
+        if automatic:
+            recorder.observe("click_at_xy", (10, 20), {})
+        else:
+            recorder.start_recording()
+        return Path(recorder.recording_dir())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = [job.result() for job in (pool.submit(record), pool.submit(record))]
+
+    assert {left, right} == {first, first.with_name(first.name + "-2")}
+    for directory in (left, right):
+        assert [event["frame"] for event in _events(directory)] == ["0001.jpg"]
+        assert json.loads((directory / "meta.json").read_text(encoding="utf-8"))["name"] == directory.name
