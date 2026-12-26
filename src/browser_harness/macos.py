@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
 
 from .admin import _BROWSER_LAUNCH, _DEFAULT_LAUNCH, daemon_browser_ready
-from .daemon import remote_debugging_toggle_profiles
+from .daemon import remote_debugging_toggle_profiles, unreadable_note
 
 _APPLESCRIPT = r'''using terms from application "System Events"
     on hasApprovalHeading(nodeRef)
@@ -136,12 +138,18 @@ def approve_remote_debugging() -> tuple[str, str | None]:
     if daemon_browser_ready():
         return "ready", None
 
-    if not _any_toggle_enabled():
-        return (
-            "setup-required",
-            'first enable "Allow remote debugging for this browser instance" at '
-            "chrome://inspect/#remote-debugging, then run `browser-harness mac-approve` again",
-        )
+    # BU_CDP_WS/BU_CDP_URL already names a live endpoint: the toggle is not in question.
+    explicit = os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL")
+    if not explicit and not _any_toggle_enabled():
+        if note := unreadable_note():
+            # An unreadable Local State (sandbox, TCC) hides the toggle; it may well be on.
+            print(f"browser-harness: {note}; looking for the Allow sheet anyway", file=sys.stderr, flush=True)
+        else:
+            return (
+                "setup-required",
+                'first enable "Allow remote debugging for this browser instance" at '
+                "chrome://inspect/#remote-debugging, then run `browser-harness mac-approve` again",
+            )
 
     if _accessibility_trusted() is False:
         return "accessibility-required", _ACCESSIBILITY_DETAIL

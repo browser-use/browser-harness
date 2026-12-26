@@ -175,3 +175,36 @@ def test_mac_approve_script_compiles(tmp_path):
         input=macos._APPLESCRIPT, text=True, capture_output=True, check=False,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_mac_approve_names_an_unreadable_local_state_and_still_clicks(monkeypatch, capsys):
+    """A sandbox that can't read Local State says so instead of asking to enable the toggle."""
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("BU_CDP_WS", raising=False)
+    monkeypatch.delenv("BU_CDP_URL", raising=False)
+    _no_ready_daemon(monkeypatch)
+    monkeypatch.setattr(macos, "remote_debugging_toggle_profiles", lambda: [])
+    monkeypatch.setattr(macos, "unreadable_note", lambda: "cannot read /L/Local State: permission denied")
+    monkeypatch.setattr(
+        macos.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="ready\n", stderr=""),
+    )
+
+    assert macos.approve_remote_debugging() == ("ready", None)
+    err = capsys.readouterr().err
+    assert "cannot read /L/Local State: permission denied" in err
+    assert "enable" not in err
+
+
+def test_mac_approve_with_bu_cdp_ws_skips_the_toggle_check(monkeypatch):
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("BU_CDP_WS", "ws://127.0.0.1:9222/devtools/browser/x")
+    _no_ready_daemon(monkeypatch)
+    monkeypatch.setattr(macos, "remote_debugging_toggle_profiles", lambda: [])
+    monkeypatch.setattr(macos, "unreadable_note", lambda: "")
+    monkeypatch.setattr(
+        macos.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="ready\n", stderr=""),
+    )
+
+    assert macos.approve_remote_debugging() == ("ready", None)
