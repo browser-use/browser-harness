@@ -685,6 +685,7 @@ class Daemon:
         self.owners = {}         # owner key -> Owner
         self.tab_owner = {}      # target_id -> owner key
         self.session_owner = {}  # session_id -> owner key
+        self._needs_domains = set()  # retry incomplete setup on the same session after a probe timeout
         self.info = {}           # target_id -> latest targetInfo
         self.downloads = {}      # download guid -> owner key, while the download runs
         self.stop = None         # asyncio.Event, set inside start()
@@ -829,6 +830,7 @@ class Daemon:
         o = self.owners[key]
         sid = o.tabs.pop(tid, None)
         self.session_owner.pop(sid, None)
+        self._needs_domains.discard(sid)
         if sid and sid == o.dialog_session:
             o.dialog = None  # its dialog went with it
         o.marks.pop(tid, None)
@@ -905,8 +907,11 @@ class Daemon:
                     o.tabs[tid], self.session_owner[sid] = sid, key
                     self._bind(sid, tid)
                     self.own_targets.add(tid)
-                    await self._enable_default_domains(sid)
-                    self._mark(key, tid)
+                    self._needs_domains.add(sid)
+            if sid in self._needs_domains:
+                await self._enable_default_domains(sid)
+                self._needs_domains.discard(sid)
+                self._mark(key, tid)
             if tid not in o.tabs:
                 o.gone = None
                 raise RuntimeError(self._closed(o, tid))
@@ -1092,6 +1097,7 @@ class Daemon:
                 o.gone = f"tab-crashed: your tab {tid} {self.info.get(tid, {}).get('url', '')} crashed. Nothing was sent. Call goto_url(url) to reload it or new_tab(url)."
         elif method == "Target.detachedFromTarget":
             self.session_target.pop(p.get("sessionId"), None)
+            self._needs_domains.discard(p.get("sessionId"))
             o = self.owners.get(self.session_owner.pop(p.get("sessionId"), None))
             if o and o.tabs.get(tid) == p.get("sessionId"):
                 o.tabs[tid] = None  # reattached on next use

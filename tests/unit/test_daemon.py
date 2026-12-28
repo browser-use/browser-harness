@@ -860,6 +860,12 @@ def test_ensure_real_tab_deadline_includes_first_session_setup(monkeypatch):
     assert not d.cdp.sent("Runtime.evaluate")
     assert after == tab
 
+    d.cdp.send_raw = send
+    [session] = _run(d, meta("a", "session"))
+    assert len(d.cdp.sent("Target.attachToTarget")) == 1
+    assert d.cdp.sent("Runtime.enable") == [session["session_id"]]
+    assert d.cdp.sent("Network.enable") == [session["session_id"]] * 2
+
 
 def test_ensure_real_tab_leaves_a_dialog_open_and_propagates_cdp_errors(monkeypatch):
     monkeypatch.setenv("BH_TAB_MARKER", "0")
