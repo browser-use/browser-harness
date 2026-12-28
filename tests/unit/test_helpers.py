@@ -567,6 +567,16 @@ def test_ensure_real_tab_requests_a_probe_and_preserves_the_tab_dict():
     send.assert_called_once_with({"meta": "ensure_real_tab"})
 
 
+def test_ensure_real_tab_suggests_reload_only_for_an_old_daemon():
+    old = RuntimeError("unknown request 'ensure_real_tab': this daemon speaks protocol 2; update browser-harness")
+    with patch.object(helpers, "_send", side_effect=[old, RuntimeError("tab-closed")]) as send:
+        with pytest.raises(RuntimeError, match="browser-harness --reload.*Cloud"):
+            helpers.ensure_real_tab()
+        with pytest.raises(RuntimeError, match="^tab-closed$"):
+            helpers.ensure_real_tab()
+    assert send.call_count == 2
+
+
 def test_switch_tab_is_one_daemon_command_that_does_not_activate_by_default(monkeypatch):
     sent = _daemon_replies(monkeypatch, {"session_id": "session-new"})
 

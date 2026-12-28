@@ -531,7 +531,16 @@ def ensure_real_tab():
     """Like current_tab(), but require a JavaScript response within 2s.
     A responsive page can still have a pending navigation or a blocked origin.
     """
-    return _tab_info("ensure_real_tab")
+    try:
+        return _tab_info("ensure_real_tab")
+    except RuntimeError as exc:
+        if not str(exc).startswith("unknown request 'ensure_real_tab'"):
+            raise
+        raise RuntimeError(
+            "daemon-outdated: ensure_real_tab() needs a newer daemon. "
+            "For local Chrome, run browser-harness --reload with the same BU_NAME and retry. "
+            "Reloading a Cloud daemon stops its browser."
+        ) from exc
 
 def iframe_target(url_substr):
     """First cross-origin iframe inside your current tab whose URL contains `url_substr`.
