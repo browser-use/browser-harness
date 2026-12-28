@@ -97,6 +97,12 @@ print(page_info())
 PY
 ```
 
+If you already have a browser from another provider, get its complete, authorized browser-level CDP WebSocket URL
+from the provider’s dashboard or API. Set `BU_CDP_WS` to that URL, including any required query parameters, before
+starting `browser-harness`. Keep the URL private and avoid page-specific endpoints. You can skip Browser Use Cloud
+login. By default, `browser-harness --reload` stops the selected daemon. The hosted browser may keep running, so
+stop or delete it through the provider when you’re done.
+
 ## Feedback
 
 Once it runs, or if it fails, send the Browser Use team one feedback message, good or bad: what you set up, how you
