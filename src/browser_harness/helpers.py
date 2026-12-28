@@ -476,7 +476,10 @@ def mark_tab(tab, mark):
 
 def current_tab():
     """Your current tab. A fresh owner gets its own background tab, never the person's."""
-    r = _send({"meta": "current_tab"})
+    return _tab_info("current_tab")
+
+def _tab_info(meta):
+    r = _send({"meta": meta})
     return {
         "targetId": r["targetId"],
         "target_id": r["targetId"],
@@ -525,8 +528,10 @@ def close_tab(target=None):
 
 
 def ensure_real_tab():
-    """Your current tab, opening your own background tab if you have none. Never takes the person's tab."""
-    return current_tab()
+    """Like current_tab(), but require a JavaScript response within 2s.
+    A responsive page can still have a pending navigation or a blocked origin.
+    """
+    return _tab_info("ensure_real_tab")
 
 def iframe_target(url_substr):
     """First cross-origin iframe inside your current tab whose URL contains `url_substr`.

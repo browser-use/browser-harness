@@ -249,7 +249,7 @@ def browser_close_tab(target: str | None = None):
 
 @_tool
 def browser_ensure_real_tab():
-    """Return your current tab, opening your own background tab if you have none."""
+    """Return your current tab (opening your own if needed) if JavaScript responds within 2s. Navigation may still be pending."""
     return ensure_real_tab()
 
 

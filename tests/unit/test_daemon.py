@@ -811,6 +811,56 @@ def test_current_tab_meta_passes_the_owners_target_id():
     assert [p for m, p, s in d.cdp.calls if m == "Target.getTargetInfo"][-1] == {"targetId": "person-tab"}
 
 
+def test_ensure_real_tab_bounds_the_probe_and_recovers_on_the_same_tab(monkeypatch):
+    monkeypatch.setenv("BH_TAB_MARKER", "0")
+    d = _daemon(PERSON)
+    [tab] = _run(d, meta("a", "new_tab"))
+    send = d.cdp.send_raw
+    probes = []
+    cancelled = []
+
+    async def renderer(method, params=None, session_id=None):
+        if method != "Runtime.evaluate":
+            return await send(method, params, session_id)
+        probes.append((params, session_id))
+        if len(probes) == 1:
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled.append(session_id)
+                raise
+        return {"result": {"type": "number", "value": 1}}
+
+    d.cdp.send_raw = renderer
+    d.cdp.calls.clear()
+    before, timeout, recovered = _run(d, meta("a", "current_tab"), meta("a", "ensure_real_tab"),
+                                      meta("a", "ensure_real_tab"))
+    assert "tab not responding" in timeout["error"]
+    assert cancelled == [tab["session_id"]]
+    assert recovered == before
+    assert recovered["targetId"] == tab["target_id"]
+    assert probes == [({"expression": "1"}, tab["session_id"])] * 2
+    assert [m for m, _, _ in d.cdp.calls] == ["Target.getTargetInfo"] * 2
+
+
+def test_ensure_real_tab_leaves_a_dialog_open_and_propagates_cdp_errors(monkeypatch):
+    monkeypatch.setenv("BH_TAB_MARKER", "0")
+    d = _daemon()
+    [tab] = _run(d, meta("a", "new_tab"))
+    d._record_event("Page.javascriptDialogOpening", {"type": "alert"}, tab["session_id"])
+    d.cdp.calls.clear()
+    error, pending = _run(d, meta("a", "ensure_real_tab"), meta("a", "pending_dialog"))
+    assert "dialog" in error["error"]
+    assert pending["dialog"]["type"] == "alert"
+    assert not d.cdp.calls
+
+    d._record_event("Page.javascriptDialogClosed", {}, tab["session_id"])
+    d.cdp.fail["Runtime.evaluate"] = RuntimeError("Execution context was destroyed")
+    error, empty = _run(d, meta("a", "ensure_real_tab"), meta("a", "ensure_real_tab"))
+    assert error == {"error": "Execution context was destroyed"}
+    assert "probe failed" in empty["error"]
+
+
 def test_an_unknown_request_or_a_set_session_to_a_missing_tab_opens_no_tab():
     d = _daemon()
 

@@ -1434,7 +1434,7 @@ class Daemon:
             tid = o.current if reuse else await self._create_tab()
             self._own(key, tid, current=False, created=not reuse)
             return {"target_id": tid, "session_id": await self._switch(key, o, tid)}
-        if meta not in ("session", "current_tab"):
+        if meta not in ("session", "current_tab", "ensure_real_tab"):
             return {"error": f"unknown request {meta!r}: this daemon speaks protocol {ipc.PROTOCOL}; update browser-harness"}
         if o.gone:
             gone, o.gone = o.gone, None
@@ -1442,6 +1442,22 @@ class Daemon:
         tid = await self._current(key, o)
         if meta == "session":
             return {"session_id": await self._session(key, o, tid)}
+        if meta == "ensure_real_tab":
+            # Target.getTargetInfo answers even when the renderer is stuck. Pin the
+            # probe to this tab and bound the daemon's wait too, not just the IPC client.
+            sid = await self._session(key, o, tid, "Runtime.evaluate")
+            if o.dialog and o.dialog_session == sid:
+                return {"error": "tab not responding: a dialog is open. Check page_info() before retrying."}
+            probe = {"method": "Runtime.evaluate", "params": {"expression": "1"}, "session_id": sid}
+            try:
+                reply = await asyncio.wait_for(self._send(key, o, probe), timeout=2)
+            except asyncio.TimeoutError:
+                return {"error": "tab not responding: Runtime.evaluate timed out after 2s. Navigation may still be pending. Retry ensure_real_tab() later."}
+            if "error" in reply:
+                return reply
+            result = reply["result"]
+            if "exceptionDetails" in result or result.get("result", {}).get("value") != 1:
+                return {"error": "tab not responding: JavaScript probe failed. Retry ensure_real_tab() after the page settles."}
         info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": tid}))["targetInfo"]
         return {"targetId": tid, "url": info.get("url", ""), "title": info.get("title", "")}
 

@@ -560,6 +560,13 @@ def _daemon_replies(monkeypatch, reply):
     return sent
 
 
+def test_ensure_real_tab_requests_a_probe_and_preserves_the_tab_dict():
+    tab = {"targetId": "tab", "url": "about:blank", "title": ""}
+    with patch.object(helpers, "_send", return_value=tab) as send:
+        assert helpers.ensure_real_tab() == {**tab, "target_id": "tab"}
+    send.assert_called_once_with({"meta": "ensure_real_tab"})
+
+
 def test_switch_tab_is_one_daemon_command_that_does_not_activate_by_default(monkeypatch):
     sent = _daemon_replies(monkeypatch, {"session_id": "session-new"})
 
