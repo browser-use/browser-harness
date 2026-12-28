@@ -843,6 +843,24 @@ def test_ensure_real_tab_bounds_the_probe_and_recovers_on_the_same_tab(monkeypat
     assert [m for m, _, _ in d.cdp.calls] == ["Target.getTargetInfo"] * 2
 
 
+def test_ensure_real_tab_deadline_includes_first_session_setup(monkeypatch):
+    monkeypatch.setenv("BH_TAB_MARKER", "0")
+    d = _daemon()
+    [tab] = _run(d, meta("a", "current_tab"))
+    send = d.cdp.send_raw
+
+    async def renderer(method, params=None, session_id=None):
+        if method == "Runtime.enable":
+            await asyncio.sleep(5)
+        return await send(method, params, session_id)
+
+    d.cdp.send_raw = renderer
+    error, after = _run(d, meta("a", "ensure_real_tab"), meta("a", "current_tab"))
+    assert "timed out after 2s" in error["error"]
+    assert not d.cdp.sent("Runtime.evaluate")
+    assert after == tab
+
+
 def test_ensure_real_tab_leaves_a_dialog_open_and_propagates_cdp_errors(monkeypatch):
     monkeypatch.setenv("BH_TAB_MARKER", "0")
     d = _daemon()

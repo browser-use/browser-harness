@@ -1445,14 +1445,16 @@ class Daemon:
         if meta == "ensure_real_tab":
             # Target.getTargetInfo answers even when the renderer is stuck. Pin the
             # probe to this tab and bound the daemon's wait too, not just the IPC client.
-            sid = await self._session(key, o, tid, "Runtime.evaluate")
-            if o.dialog and o.dialog_session == sid:
-                return {"error": "tab not responding: a dialog is open. Check page_info() before retrying."}
-            probe = {"method": "Runtime.evaluate", "params": {"expression": "1"}, "session_id": sid}
             try:
-                reply = await asyncio.wait_for(self._send(key, o, probe), timeout=2)
-            except asyncio.TimeoutError:
-                return {"error": "tab not responding: Runtime.evaluate timed out after 2s. Navigation may still be pending. Retry ensure_real_tab() later."}
+                async with asyncio.timeout(2):
+                    sid = await self._session(key, o, tid, "Runtime.evaluate")
+                    if o.dialog and o.dialog_session == sid:
+                        return {"error": "tab not responding: a dialog is open. Check page_info() before retrying."}
+                    probe = {"method": "Runtime.evaluate", "params": {"expression": "1"}, "session_id": sid}
+                    reply = await self._send(key, o, probe)
+            except TimeoutError:
+                return {"error": "tab not responding: JavaScript check timed out after 2s. "
+                                 "Navigation may still be pending. Retry ensure_real_tab() later."}
             if "error" in reply:
                 return reply
             result = reply["result"]
