@@ -262,7 +262,7 @@ def test_fill_input_focuses_types_and_fires_events():
 
     def fake_js(expr, **kwargs):
         js_calls.append(expr)
-        return True  # focus call must return True (element found)
+        return True  # target received focus
 
     with patch("browser_harness.helpers.cdp", side_effect=fake_cdp), \
          patch("browser_harness.helpers.js", side_effect=fake_js):
@@ -276,7 +276,7 @@ def test_fill_input_focuses_types_and_fires_events():
 
 def test_fill_input_raises_when_element_not_found():
     def fake_js(expr, **kwargs):
-        return False  # element not found
+        return None  # element not found
 
     with patch("browser_harness.helpers.js", side_effect=fake_js):
         with pytest.raises(RuntimeError, match="element not found"):
