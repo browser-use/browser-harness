@@ -286,7 +286,7 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
         e.focus();
         if (document.activeElement !== e) return false;
         if (e.readOnly) return 'readonly';
-        {target} = e;
+        {target} = {{e}};
         return true;
     }})()""")
     if focused is None:
@@ -298,7 +298,8 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
 
     def check_focus(action=""):
         if not js(f"""(() => {{
-            const e = {target};
+            const state = {target};
+            const e = state?.e;
             if (!e || document.activeElement !== e || e.readOnly || e.matches(':disabled')) return false;
             {action}
             return true;
@@ -308,7 +309,7 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
     try:
         _fill_keys(text, clear_first, check_focus)
     finally:
-        js(f"delete {target}")
+        js(f"{target}?.cleanup?.(); delete {target}")
 
 
 def _fill_keys(text, clear_first, check_focus):
@@ -334,10 +335,11 @@ def _fill_keys(text, clear_first, check_focus):
                     event.preventDefault();
             }, options);
             const timer = setTimeout(() => controller.abort(), 5000);
-            window.addEventListener('keyup', () => {
+            state.cleanup = () => {
                 clearTimeout(timer);
                 controller.abort();
-            }, options);
+            };
+            window.addEventListener('keyup', state.cleanup, options);
         """)
         press_key("Backspace")
     for ch in text:

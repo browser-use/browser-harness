@@ -50,3 +50,23 @@ print(json.dumps(js('[d.textContent, t.value, events]')))
     assert result == ['edit', 'start!', [
         ['keydown', True], ['input', True], ['keyup', True], ['input', False], ['change', False],
     ]]
+
+
+def test_failed_backspace_releases_delete_guard(harness):
+    assert harness("""
+from unittest.mock import patch
+from browser_harness import helpers
+
+new_tab('data:text/html,<input id=p value=keep><input id=t value=old>')
+wait_for_load()
+with patch.object(helpers, 'press_key', side_effect=RuntimeError('dispatch failed')):
+    try:
+        fill_input('#t', 'xy')
+    except RuntimeError as exc:
+        assert str(exc) == 'dispatch failed'
+    else:
+        raise AssertionError('expected dispatch failure')
+js("p.focus(); p.setSelectionRange(4, 4)")
+press_key('Backspace')
+print(js('p.value'))
+""") == 'kee'
