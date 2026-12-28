@@ -272,20 +272,46 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
     submit buttons disabled. This helper focuses the element, clears it, types via real
     key events, then fires synthetic input+change events so the framework sees the update.
 
-    Raises RuntimeError if the element is missing or cannot receive focus. Pass timeout>0 to wait for
+    Raises RuntimeError if the element is missing, read-only or loses focus. Pass timeout>0 to wait for
     late-rendered elements (e.g. after a route change) before typing.
     """
     if timeout > 0:
         if not wait_for_element(selector, timeout=timeout):
             raise RuntimeError(f"fill_input: element not found: {selector!r}")
-    focused = js(
-        f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
-        "if(!e)return null;e.focus();return document.activeElement===e;})()"
-    )
+    # A selector like .active can resolve to a different field after keyDown.
+    target = f"document.__bhFill{time.monotonic_ns()}"
+    focused = js(f"""(() => {{
+        const e = document.querySelector({json.dumps(selector)});
+        if (!e) return null;
+        e.focus();
+        if (document.activeElement !== e) return false;
+        if (e.readOnly) return 'readonly';
+        {target} = e;
+        return true;
+    }})()""")
     if focused is None:
         raise RuntimeError(f"fill_input: element not found: {selector!r}")
+    if focused == "readonly":
+        raise RuntimeError(f"fill_input: read-only element: {selector!r}")
     if not focused:
         raise RuntimeError(f"fill_input: could not focus element: {selector!r}")
+
+    def check_focus(action=""):
+        if not js(f"""(() => {{
+            const e = {target};
+            if (!e || document.activeElement !== e || e.readOnly || e.matches(':disabled')) return false;
+            {action}
+            return true;
+        }})()"""):
+            raise RuntimeError(f"fill_input: lost focus or editability: {selector!r}")
+
+    try:
+        _fill_keys(text, clear_first, check_focus)
+    finally:
+        js(f"delete {target}")
+
+
+def _fill_keys(text, clear_first, check_focus):
     if clear_first:
         # Dispatch select-all directly — NOT via press_key, which always emits a
         # `char` event for single-char keys. With Ctrl/Cmd held, that `char`
@@ -298,15 +324,29 @@ def fill_input(selector, text, clear_first=True, timeout=0.0):
         cdp("Input.dispatchKeyEvent", type="rawKeyDown", **select_all)
         cdp("Input.dispatchKeyEvent", type="keyUp",
             **{k: v for k, v in select_all.items() if k != "commands"})
+        # Backspace can delete in another field inside keyDown itself. Guard
+        # that default action until keyUp, with a fallback if CDP disconnects.
+        check_focus("""
+            const controller = new AbortController();
+            const options = {capture: true, signal: controller.signal};
+            window.addEventListener('beforeinput', event => {
+                if (event.inputType === 'deleteContentBackward' && event.target !== e)
+                    event.preventDefault();
+            }, options);
+            const timer = setTimeout(() => controller.abort(), 5000);
+            window.addEventListener('keyup', () => {
+                clearTimeout(timer);
+                controller.abort();
+            }, options);
+        """)
         press_key("Backspace")
     for ch in text:
-        press_key(ch)
-    js(
-        f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
-        f"if(!e)return;"
-        f"e.dispatchEvent(new Event('input',{{bubbles:true}}));"
-        f"e.dispatchEvent(new Event('change',{{bubbles:true}}));}})();"
-    )
+        check_focus()
+        _press_key(ch, 0, before_char=check_focus)
+    check_focus("""
+        e.dispatchEvent(new Event('input', {bubbles:true}));
+        e.dispatchEvent(new Event('change', {bubbles:true}));
+    """)
 
 _KEYS = {  # key → (windowsVirtualKeyCode, code, text)
     "Enter": (13, "Enter", "\r"), "Tab": (9, "Tab", "\t"), "Backspace": (8, "Backspace", ""),
@@ -364,6 +404,10 @@ def press_key(key, modifiers=0):
     unless the caller is already composing a shortcut with Alt/Ctrl/Meta — there,
     the caller's intent wins over the physical truth.
     """
+    _press_key(key, modifiers)
+
+
+def _press_key(key, modifiers, before_char=None):
     if key in _KEYS:
         vk, code, text = _KEYS[key]
     elif len(key) == 1:
@@ -381,9 +425,13 @@ def press_key(key, modifiers=0):
     shortcut_modifiers = modifiers & (1 | 2 | 4)  # Alt/Ctrl/Meta turn single keys into shortcuts.
     printable_char = len(key) == 1 and bool(text) and not shortcut_modifiers
     cdp("Input.dispatchKeyEvent", type="keyDown", **base, **({} if printable_char or not text else {"text": text}))
-    if printable_char:
-        cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
-    cdp("Input.dispatchKeyEvent", type="keyUp", **base)
+    try:
+        if printable_char:
+            if before_char:
+                before_char()
+            cdp("Input.dispatchKeyEvent", type="char", text=text, **base)
+    finally:
+        cdp("Input.dispatchKeyEvent", type="keyUp", **base)
 
 def scroll(x, y, dy=-300, dx=0):
     cdp("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
