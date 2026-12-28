@@ -47,6 +47,49 @@ _APPLESCRIPT = r'''using terms from application "System Events"
         end try
         return false
     end clickAllow
+
+    on scanApprovalSheet(nodeRef, stateRec)
+        -- Recursive UI-elements walk (same traversal as clickAllow): Chrome's
+        -- `entire contents of sheetRef` returns empty on macOS, while
+        -- `UI elements of nodeRef` reaches every button and static text.
+        try
+            set r to (role of nodeRef as text)
+            if r is "AXButton" then
+                set buttonCount of stateRec to (buttonCount of stateRec) + 1
+                set lastRef of stateRec to nodeRef
+            else if r is "AXStaticText" then
+                if (value of nodeRef as text) contains "URL" then
+                    set mentionsUrl of stateRec to true
+                end if
+            end if
+        end try
+        try
+            repeat with childRef in UI elements of nodeRef
+                my scanApprovalSheet(childRef, stateRec)
+            end repeat
+        end try
+    end scanApprovalSheet
+
+    on clickLastButton(sheetRef)
+        -- Locale-independent fallback: the sheet title and button titles are
+        -- localized (e.g. Russian), so name matching cannot find them.
+        -- Identify the prompt structurally before pressing anything: this
+        -- dialog has exactly three buttons and its body copy mentions URL
+        -- access ("any URL" in English, "URL" survives most localizations).
+        -- Fail closed on anything else. Allow is the last button in the
+        -- accessibility tree (disable in settings, cancel, allow): logical
+        -- order, so it holds for right-to-left layouts, unlike screen position.
+        -- The sheet exposes no AXDefaultButton and no DOM id to use instead.
+        set stateRec to {lastRef:missing value, buttonCount:0, mentionsUrl:false}
+        my scanApprovalSheet(sheetRef, stateRec)
+        if (buttonCount of stateRec) is 3 and (mentionsUrl of stateRec) and (lastRef of stateRec) is not missing value then
+            try
+                perform action "AXPress" of (lastRef of stateRec)
+                return true
+            end try
+        end if
+        return false
+    end clickLastButton
 end using terms from
 
 set resultText to "not-found"
@@ -64,6 +107,9 @@ tell application "System Events"
                                     set resultText to "ready"
                                     exit repeat
                                 end if
+                            else if my clickLastButton(s) then
+                                set resultText to "ready"
+                                exit repeat
                             end if
                         end repeat
                     end try
