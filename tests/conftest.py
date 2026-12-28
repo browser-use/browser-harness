@@ -26,6 +26,7 @@ def _runtime_in_tmp(tmp_path, monkeypatch):
     # runtime dir while this process pings tmp_path, so start_remote_daemon() never sees them come up.
     monkeypatch.setenv("BH_RUNTIME_DIR", str(tmp_path))
     monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)  # tests may themselves run inside a sub-agent
+    monkeypatch.setenv("BH_MAC_AUTO_APPROVE", "0")  # never click a real Chrome sheet; tests opt back in
 
 
 @pytest.fixture(autouse=True)

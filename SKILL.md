@@ -159,7 +159,7 @@ on.
 
 - `chrome://inspect/#remote-debugging` must be enabled for local Chrome control. When the harness has to relaunch a closed Chrome it ticks that box itself (Local State) and launches in the background, so setup needs no click there.
 - Chrome shows one "Allow remote debugging?" dialog per browser-level connection and that dialog brings Chrome to the front by design (Chromium `DevToolsConnectionDialog` calls `Activate()`). The floor is one Allow per Chrome run. Every extra daemon connection (a named local daemon, a daemon restart, `--reload`) is one more dialog and one more focus steal, and a dialog whose connection died stays on screen until dismissed.
-- On macOS, if local Chrome shows an "Allow remote debugging?" popup, call `mac-approve` once with the same `BU_NAME` while the original browser command waits. Do not poll or rerun the browser command; remote and cloud browsers do not use this helper.
+- On macOS the browser command clicks the "Allow remote debugging?" popup itself (`BH_MAC_AUTO_APPROVE=0` turns it off; then run `mac-approve` with the same `BU_NAME` while it waits). Do not background, poll or rerun it; remote and cloud browsers have no popup.
 - Omnibox popups are not real work tabs.
 - CDP target order is not Chrome's visible tab-strip order.
 - `BU_CDP_URL` is an HTTP DevTools endpoint; the daemon resolves it to WebSocket.

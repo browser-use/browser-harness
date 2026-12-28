@@ -48,9 +48,11 @@ run `browser-harness recordings disable`. Preserve an existing `(config)` or
 If Chrome is closed, skip this: the harness ticks the checkbox below in Chrome's
 Local State and launches Chrome in the background (`open -g`). Only the one
 "Allow remote debugging?" dialog remains, once per Chrome run. Chrome itself
-brings its window forward for that dialog; `mac-approve` clicks it and adds no
-focus change of its own. Set `BH_PRESET_INSPECT_TOGGLE=0`
-to keep the harness from editing Local State.
+brings its window forward for that dialog. On macOS the waiting command clicks
+it itself, the same way `browser-harness mac-approve` does, with no focus change
+of its own; elsewhere, click Allow. Set `BH_PRESET_INSPECT_TOGGLE=0` to keep the
+harness from editing Local State. Set `BH_MAC_AUTO_APPROVE=0` to click Allow
+yourself or run `mac-approve` (same `BU_NAME`) while the command waits.
 
 If Chrome is already running, in Chrome:
 
