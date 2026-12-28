@@ -35,3 +35,10 @@ def _no_real_telemetry(monkeypatch):
     from browser_harness import telemetry
     monkeypatch.setattr(telemetry, "post_detached", lambda payload, host: None)
     monkeypatch.setenv("BH_POSTHOG_HOST", "http://127.0.0.1:9")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_lsof(monkeypatch):
+    """Port discovery must not find the developer's own running Chrome."""
+    from browser_harness import daemon
+    monkeypatch.setattr(daemon, "browser_listening_ports", lambda: [])
