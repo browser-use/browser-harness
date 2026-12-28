@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.17
+
+### Recordings
+- Recording summaries and text reveals read events one line at a time. Source hashing reads files in chunks. Both changes reduce memory use on large recordings.
+
+### Browsers with many tabs
+- Daemon health checks skip fetching tab details when the browser supports filtering.
+- Tab cleanup stops scanning as soon as it finds a second page, while still keeping the last page open.
+
 ## 0.1.16
 
 ### CDP URLs
