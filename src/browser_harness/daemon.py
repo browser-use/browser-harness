@@ -685,6 +685,7 @@ class Daemon:
         self.owners = {}         # owner key -> Owner
         self.tab_owner = {}      # target_id -> owner key
         self.session_owner = {}  # session_id -> owner key
+        self._needs_domains = set()  # retry incomplete setup on the same session after a probe timeout
         self.info = {}           # target_id -> latest targetInfo
         self.downloads = {}      # download guid -> owner key, while the download runs
         self.stop = None         # asyncio.Event, set inside start()
@@ -829,6 +830,7 @@ class Daemon:
         o = self.owners[key]
         sid = o.tabs.pop(tid, None)
         self.session_owner.pop(sid, None)
+        self._needs_domains.discard(sid)
         if sid and sid == o.dialog_session:
             o.dialog = None  # its dialog went with it
         o.marks.pop(tid, None)
@@ -905,8 +907,11 @@ class Daemon:
                     o.tabs[tid], self.session_owner[sid] = sid, key
                     self._bind(sid, tid)
                     self.own_targets.add(tid)
-                    await self._enable_default_domains(sid)
-                    self._mark(key, tid)
+                    self._needs_domains.add(sid)
+            if sid in self._needs_domains:
+                await self._enable_default_domains(sid)
+                self._needs_domains.discard(sid)
+                self._mark(key, tid)
             if tid not in o.tabs:
                 o.gone = None
                 raise RuntimeError(self._closed(o, tid))
@@ -1092,6 +1097,7 @@ class Daemon:
                 o.gone = f"tab-crashed: your tab {tid} {self.info.get(tid, {}).get('url', '')} crashed. Nothing was sent. Call goto_url(url) to reload it or new_tab(url)."
         elif method == "Target.detachedFromTarget":
             self.session_target.pop(p.get("sessionId"), None)
+            self._needs_domains.discard(p.get("sessionId"))
             o = self.owners.get(self.session_owner.pop(p.get("sessionId"), None))
             if o and o.tabs.get(tid) == p.get("sessionId"):
                 o.tabs[tid] = None  # reattached on next use
@@ -1434,7 +1440,7 @@ class Daemon:
             tid = o.current if reuse else await self._create_tab()
             self._own(key, tid, current=False, created=not reuse)
             return {"target_id": tid, "session_id": await self._switch(key, o, tid)}
-        if meta not in ("session", "current_tab"):
+        if meta not in ("session", "current_tab", "ensure_real_tab"):
             return {"error": f"unknown request {meta!r}: this daemon speaks protocol {ipc.PROTOCOL}; update browser-harness"}
         if o.gone:
             gone, o.gone = o.gone, None
@@ -1442,6 +1448,24 @@ class Daemon:
         tid = await self._current(key, o)
         if meta == "session":
             return {"session_id": await self._session(key, o, tid)}
+        if meta == "ensure_real_tab":
+            # Target.getTargetInfo answers even when the renderer is stuck. Pin the
+            # probe to this tab and bound the daemon's wait too, not just the IPC client.
+            try:
+                async with asyncio.timeout(2):
+                    sid = await self._session(key, o, tid, "Runtime.evaluate")
+                    if o.dialog and o.dialog_session == sid:
+                        return {"error": "tab not responding: a dialog is open. Check page_info() before retrying."}
+                    probe = {"method": "Runtime.evaluate", "params": {"expression": "1"}, "session_id": sid}
+                    reply = await self._send(key, o, probe)
+            except TimeoutError:
+                return {"error": "tab not responding: JavaScript check timed out after 2s. "
+                                 "Navigation may still be pending. Retry ensure_real_tab() later."}
+            if "error" in reply:
+                return reply
+            result = reply["result"]
+            if "exceptionDetails" in result or result.get("result", {}).get("value") != 1:
+                return {"error": "tab not responding: JavaScript probe failed. Retry ensure_real_tab() after the page settles."}
         info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": tid}))["targetInfo"]
         return {"targetId": tid, "url": info.get("url", ""), "title": info.get("title", "")}
 

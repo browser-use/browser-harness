@@ -476,7 +476,10 @@ def mark_tab(tab, mark):
 
 def current_tab():
     """Your current tab. A fresh owner gets its own background tab, never the person's."""
-    r = _send({"meta": "current_tab"})
+    return _tab_info("current_tab")
+
+def _tab_info(meta):
+    r = _send({"meta": meta})
     return {
         "targetId": r["targetId"],
         "target_id": r["targetId"],
@@ -525,8 +528,19 @@ def close_tab(target=None):
 
 
 def ensure_real_tab():
-    """Your current tab, opening your own background tab if you have none. Never takes the person's tab."""
-    return current_tab()
+    """Like current_tab(), but require a JavaScript response within 2s.
+    A responsive page can still have a pending navigation or a blocked origin.
+    """
+    try:
+        return _tab_info("ensure_real_tab")
+    except RuntimeError as exc:
+        if not str(exc).startswith("unknown request 'ensure_real_tab'"):
+            raise
+        raise RuntimeError(
+            "daemon-outdated: ensure_real_tab() needs a newer daemon. "
+            "For local Chrome, run browser-harness --reload with the same BU_NAME and retry. "
+            "Reloading a Cloud daemon stops its browser."
+        ) from exc
 
 def iframe_target(url_substr):
     """First cross-origin iframe inside your current tab whose URL contains `url_substr`.
