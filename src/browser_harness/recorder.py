@@ -97,6 +97,21 @@ def _marker():
     return _recordings_root() / f".active-{os.environ.get('BU_NAME', 'default')}{'' if owner == 'default' else '-' + owner}"
 
 
+def _allocate_recording_dir(stamp):
+    """Reserve a generated name even when other owners start at the same time."""
+    root = _recordings_root()
+    root.mkdir(parents=True, exist_ok=True)
+    directory = root / stamp
+    suffix = 2
+    while True:
+        try:
+            directory.mkdir()
+            return directory
+        except FileExistsError:
+            directory = root / f"{stamp}-{suffix}"
+            suffix += 1
+
+
 def start_recording(name=None, title=None):
     """Record the session: one screenshot + trace line per action, until
     stop_recording(). Survives across CLI invocations. Returns the recording
@@ -104,9 +119,12 @@ def start_recording(name=None, title=None):
     See interaction-skills/make-video.md to turn the recording into a video."""
     if _env_override() is False:
         raise RuntimeError("recording disabled by BH_RECORD=0")
-    name = name or time.strftime("rec-%Y%m%d-%H%M%S")
-    d = _recordings_root() / name
-    d.mkdir(parents=True, exist_ok=True)
+    if name:
+        d = _recordings_root() / name
+        d.mkdir(parents=True, exist_ok=True)
+    else:
+        d = _allocate_recording_dir(time.strftime("rec-%Y%m%d-%H%M%S"))
+        name = d.name
     meta = {"name": name, "title": title, "started": round(time.time(), 3)}
     (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     _marker().write_text(str(d), encoding="utf-8")
@@ -213,13 +231,8 @@ def _auto_idle_gap():
 
 def _auto_start():
     """Begin an auto-recording silently — no stdout (agents parse it)."""
-    stamp = time.strftime("session-%Y%m%d-%H%M%S")
-    name, n = stamp, 2
-    while (_recordings_root() / name).exists():  # avoid same-second collisions
-        name = f"{stamp}-{n}"; n += 1
-    d = _recordings_root() / name
-    d.mkdir(parents=True, exist_ok=True)
-    meta = {"name": name, "title": None, "started": round(time.time(), 3), "auto": True}
+    d = _allocate_recording_dir(time.strftime("session-%Y%m%d-%H%M%S"))
+    meta = {"name": d.name, "title": None, "started": round(time.time(), 3), "auto": True}
     (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     _marker().write_text(str(d), encoding="utf-8")
     return d
