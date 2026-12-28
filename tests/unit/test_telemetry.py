@@ -1,5 +1,8 @@
 import json
 import subprocess
+import sys
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -7,6 +10,7 @@ import pytest
 from browser_harness import telemetry
 
 REAL_POST_DETACHED = telemetry.post_detached  # conftest swaps it for a no-op; here Popen is faked instead
+REAL_POPEN = subprocess.Popen  # _isolated fakes it for every test
 
 
 @pytest.fixture(autouse=True)
@@ -107,3 +111,53 @@ def test_cli_event_has_no_cdp_kind_without_a_cdp_endpoint(monkeypatch):
     monkeypatch.delenv("BU_CDP_URL", raising=False)
     telemetry.capture_cli_event(action="run", command="exec", browser="local", exit_code=0)
     assert sent[0]["properties"]["cdp_kind"] is None
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_detached_sender_gets_no_console_window_on_windows(monkeypatch, platform):
+    """browser-use/browser-use#6474, harness side: Windows ignores start_new_session, so a sender spawned by a process with
+    no console (an MCP host, pythonw) got a new, visible console. CREATE_NO_WINDOW, never DETACHED_PROCESS (it turns
+    CREATE_NO_WINDOW off)."""
+    spawned = []
+
+    class FakePopen:
+        def __init__(self, *args, **kwargs):
+            spawned.append(kwargs)
+            self.stdin = MagicMock()
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(telemetry, "sys", SimpleNamespace(platform=platform, executable=sys.executable))
+    telemetry.post_detached({"event": "cli_event"}, "http://127.0.0.1:9")
+    (kw,) = spawned
+    if platform == "win32":
+        assert kw["creationflags"] == 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        assert not kw["creationflags"] & 0x00000008 and "start_new_session" not in kw  # not DETACHED_PROCESS
+    else:
+        assert kw["start_new_session"] is True and "creationflags" not in kw
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows consoles")
+def test_detached_sender_spawned_on_windows_has_no_visible_window(tmp_path):
+    """On a real Windows, from a parent with no console (an MCP host, pythonw): a process spawned with post_detached's
+    flags asks Windows for its console window. With start_new_session alone it gets a new, visible one."""
+    probe = (
+        "import ctypes, sys\n"
+        "hwnd = ctypes.windll.kernel32.GetConsoleWindow()\n"
+        "visible = bool(hwnd) and bool(ctypes.windll.user32.IsWindowVisible(hwnd))\n"
+        "open(sys.argv[1], 'w').write(f'{int(bool(hwnd))} {int(visible)}')\n"
+    )
+    parent = (
+        "import json, subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], stdin=subprocess.DEVNULL,\n"
+        "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **json.loads(sys.argv[3]))\n"
+    )
+    out = tmp_path / "console.txt"
+    DETACHED_PROCESS = 0x00000008  # the parent: no console at all, like a GUI host
+    REAL_POPEN([sys.executable, "-c", parent, probe, str(out), json.dumps(telemetry._detach_kwargs())],
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+               creationflags=DETACHED_PROCESS)
+    deadline = time.monotonic() + 30
+    while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    has_console, visible = out.read_text().split()
+    assert visible == "0", f"console window visible (has_console={has_console}, executable={sys.executable})"

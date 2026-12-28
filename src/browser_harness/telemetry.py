@@ -256,6 +256,16 @@ def _send_detached(payload: dict) -> None:
     post_detached(payload, os.environ.get("BH_POSTHOG_HOST", POSTHOG_HOST))
 
 
+def _detach_kwargs() -> dict:
+    """Out of this terminal's session (POSIX) or console group (Windows), with no console window. Windows ignores
+    start_new_session: a sender spawned by a process with no console (an MCP host, pythonw) got a new, visible one
+    (browser-use/browser-use#6474). CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, never DETACHED_PROCESS, which
+    turns CREATE_NO_WINDOW off; as _ipc.spawn_kwargs() starts the daemon."""
+    if sys.platform == "win32":
+        return {"creationflags": 0x00000200 | 0x08000000}
+    return {"start_new_session": True}
+
+
 def post_detached(payload: dict, host: str) -> None:
     """POST one PostHog event to host from a detached process. Never the set_sink() send: report.py's
     library events carry their own project key and host."""
@@ -270,7 +280,7 @@ def post_detached(payload: dict, host: str) -> None:
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        **_detach_kwargs(),
     )
     assert process.stdin is not None
     process.stdin.write(json.dumps(job).encode("utf-8"))
