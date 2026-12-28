@@ -107,19 +107,59 @@ def test_mac_approve_cli_treats_ready_as_success(monkeypatch, capsys):
 def test_mac_approve_maps_pending_accessibility_consent_to_guidance(monkeypatch):
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     _no_ready_daemon(monkeypatch)
+    monkeypatch.setattr(macos, "_accessibility_trusted", lambda: None)
     _enable_chrome_toggle(monkeypatch)
-    monkeypatch.setattr(
-        macos.subprocess,
-        "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            macos.subprocess.TimeoutExpired(["osascript"], 5)
-        ),
-    )
+    timeouts = []
+
+    def pending_consent(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        raise macos.subprocess.TimeoutExpired(["osascript"], timeout)
+
+    monkeypatch.setattr(macos.subprocess, "run", pending_consent)
 
     status, detail = macos.approve_remote_debugging()
 
     assert status == "accessibility-required"
     assert "Accessibility" in detail
+    assert timeouts == [5]
+
+
+def test_mac_approve_reports_a_slow_search_as_timeout_when_trusted(monkeypatch):
+    """#1098: Edge's UI walk outlasted 5 s and was reported as accessibility-required to a trusted process."""
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    _no_ready_daemon(monkeypatch)
+    _enable_chrome_toggle(monkeypatch)
+    timeouts = []
+
+    def slow_osascript(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        raise macos.subprocess.TimeoutExpired(["osascript"], timeout)
+
+    monkeypatch.setattr(macos.subprocess, "run", slow_osascript)
+
+    status, detail = macos.approve_remote_debugging()
+
+    assert status == "timeout"
+    assert "Accessibility" not in detail
+    assert "System Events" in detail
+    assert timeouts == [30]
+
+
+def test_mac_approve_detects_user_accepting_during_a_slow_search(monkeypatch):
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos, "_accessibility_trusted", lambda: True)
+    _enable_chrome_toggle(monkeypatch)
+    readiness = iter([False, True])
+    monkeypatch.setattr(macos, "daemon_browser_ready", lambda: next(readiness))
+    monkeypatch.setattr(
+        macos.subprocess,
+        "run",
+        lambda *args, timeout, **kwargs: (_ for _ in ()).throw(
+            macos.subprocess.TimeoutExpired(["osascript"], timeout)
+        ),
+    )
+
+    assert macos.approve_remote_debugging() == ("ready", None)
 
 
 def test_mac_approve_is_unavailable_off_macos(monkeypatch):
