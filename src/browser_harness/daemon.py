@@ -290,7 +290,10 @@ def _paths_under(files, root):
     for f in files:
         if not isinstance(f, str) or not os.path.isabs(f):
             return False
-        if os.path.commonpath([root, os.path.realpath(f)]) != root:
+        try:
+            if os.path.commonpath([root, os.path.realpath(f)]) != root:
+                return False
+        except ValueError:
             return False
     return True
 

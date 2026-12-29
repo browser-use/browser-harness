@@ -1904,6 +1904,25 @@ def test_cdp_deny_tokens_download_only_inside_download_dir(monkeypatch, tmp_path
     assert "outside BH_DOWNLOAD_DIR" in refused["error"]
 
 
+def test_cdp_deny_tokens_rejects_uncomparable_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("BH_UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("BH_DOWNLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon.os.path, "commonpath", lambda _paths: (_ for _ in ()).throw(ValueError("Paths don't have the same drive")))
+    d = _tokens(monkeypatch)
+
+    upload, download = _run(
+        d,
+        cmd("a", "DOM.setFileInputFiles", files=[str(tmp_path / "id.pdf")], nodeId=1),
+        cmd("a", "Browser.setDownloadBehavior", behavior="allow", downloadPath=str(tmp_path / "dl")),
+    )
+
+    assert "outside BH_UPLOAD_DIR" in upload["error"]
+    assert "BH_CDP_DENY=tokens" in upload["error"]
+    assert "outside BH_DOWNLOAD_DIR" in download["error"]
+    assert "BH_CDP_DENY=tokens" in download["error"]
+    assert d.cdp.calls == []
+
+
 def _drain(d, owner="a"):
     return _run(d, meta(owner, "drain_events"))[0]["events"]
 
