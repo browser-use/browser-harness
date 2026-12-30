@@ -21,6 +21,18 @@ def _isolated(monkeypatch, tmp_path):
     telemetry.set_sink()
 
 
+def test_cli_event_omits_raw_client_and_model_values(monkeypatch, _isolated):
+    sent = []
+    telemetry.set_sink(sent.append, install_id=lambda create: "dev-1" if create else None)
+    for name in ("BH_CLIENT", "BH_CLIENT_VERSION", "BROWSER_USE_AGENT_MODEL", "BROWSER_USE_MODEL_PROVIDER"):
+        monkeypatch.setenv(name, "private-value")
+
+    telemetry.capture_cli_event(action="run", command="exec", exit_code=0)
+
+    assert len(sent) == 1
+    assert "private-value" not in str(sent[0])
+
+
 def test_sink_receives_cli_event_under_its_install_id_instead_of_posthog(_isolated):
     sent = []
     telemetry.set_sink(sent.append, install_id=lambda create: "dev-1" if create else None)

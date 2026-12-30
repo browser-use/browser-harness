@@ -357,11 +357,7 @@ def capture_cli_event(
                 # 'cloud' | 'cdp' | 'local'
                 "browser": browser,
                 "cdp_kind": _cdp_kind(),
-                "client": os.environ.get("BH_CLIENT") or None,
-                "client_version": os.environ.get("BH_CLIENT_VERSION") or None,
                 "agent_client": _detect_agent_client(),
-                "model": os.environ.get("BROWSER_USE_AGENT_MODEL") or None,
-                "model_provider": os.environ.get("BROWSER_USE_MODEL_PROVIDER") or None,
                 "task_length": task_length,
                 "output_length": output_length,
                 "steps": steps,
