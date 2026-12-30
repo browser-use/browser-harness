@@ -1,5 +1,5 @@
 """CDP WS holder + IPC relay (Unix socket on POSIX, TCP loopback on Windows). One daemon per BU_NAME."""
-import asyncio, json, os, platform, re, signal, socket, sys, time, urllib.error, urllib.request
+import asyncio, http.client, json, os, platform, re, signal, socket, sys, time, urllib.error, urllib.request
 from urllib.parse import urlparse
 from collections import deque
 from dataclasses import dataclass, field
@@ -8,7 +8,7 @@ from pathlib import Path
 from . import _ipc as ipc
 from . import auth
 from . import paths
-from .cdp_urls import cdp_path
+from .cdp_urls import cdp_path, is_loopback
 from cdp_use.client import CDPClient
 
 
@@ -643,6 +643,22 @@ def harness_opened_inspect():
         return False
 
 
+def _may_ask_allow(url):
+    """Only a Chrome that a person can approve gets an open-ended handshake.
+
+    BU_CDP_WS/BU_CDP_URL on this machine can be the user's Chrome: /json/version is 404 in approval mode.
+    A dedicated automation Chrome answers 200 and a hung one nothing; nobody may be there, so they keep the timeout."""
+    if BROWSER_KIND != "cdp" or not is_loopback(url):
+        return BROWSER_KIND == "local"
+    try:
+        urllib.request.urlopen(f"http://{urlparse(url).netloc.rpartition('@')[2]}/json/version", timeout=5).close()
+    except urllib.error.HTTPError as e:
+        return e.code == 404
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return False
+
+
 class _PatientCDPClient(CDPClient):
     """CDPClient whose local Chrome approval handshake has no deadline."""
 
@@ -1220,13 +1236,19 @@ class Daemon:
         self.stop = asyncio.Event()
         url = self.cdp_ws = get_ws_url()
         log(f"connecting to {_safe_connection_label(url)}")
-        self.cdp = _PatientCDPClient(url) if BROWSER_KIND == "local" else CDPClient(url)
-        if BROWSER_KIND == "local":
+        may_ask_allow = _may_ask_allow(url)
+        self.cdp = _PatientCDPClient(url) if may_ask_allow else CDPClient(url)
+        if may_ask_allow:
             # Allow while this handshake is still parked on the popup
             log("handshake-wait: if Chrome shows an 'Allow remote debugging?' popup, click Allow")
         try:
             await self._start_cdp_retrying_early_denials(url)
         except Exception as e:
+            if BROWSER_KIND == "cdp" and may_ask_allow and "403" in str(e):
+                raise RuntimeError(
+                    "permission-blocked: Chrome did not approve the remote debugging connection; "
+                    "browser-harness did not retry or create another connection"
+                )
             if os.environ.get("BU_CDP_WS"):
                 raise RuntimeError(
                     f"CDP WS handshake failed: {e} -- remote browser WebSocket connection failed. "
@@ -1239,6 +1261,9 @@ class Daemon:
                     "browser-harness did not retry or create another connection"
                 )
             raise RuntimeError(f"CDP WS handshake failed: {e} -- click Allow in Chrome if prompted, then retry")
+        if BROWSER_KIND == "cdp" and may_ask_allow:
+            # ensure_daemon() waits with no deadline only while handshake-wait is the last line
+            log("handshake-done: the browser accepted the connection, but has not listed its tabs yet")
         if BROWSER_KIND != "local":
             ipc.write_remote_marker(NAME, BROWSER_KIND, REMOTE_ID)
         orig = self.cdp._event_registry.handle_event

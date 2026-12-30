@@ -12,7 +12,7 @@ from pathlib import Path
 from . import _ipc as ipc
 from . import auth
 from . import paths
-from .cdp_urls import cdp_path
+from .cdp_urls import cdp_path, is_loopback
 from .naming import cli_name
 
 
@@ -381,6 +381,13 @@ def _is_local_chrome_mode(env=None):
     )
 
 
+def _may_ask_allow(env=None):
+    """True when Chrome can show its Allow popup: local Chrome, also when BU_CDP_WS/BU_CDP_URL names it on this machine."""
+    m = {**os.environ, **(env or {})}  # same precedence as the daemon: merged env, WS before URL
+    url = m.get("BU_CDP_WS") or m.get("BU_CDP_URL")
+    return _is_local_chrome_mode(env) or (not m.get("BU_BROWSER_ID") and is_loopback(url))
+
+
 def _daemon_wait_windows(wait, local):
     """Return normal startup and Chrome-approval wait windows in seconds."""
     explicit_wait = wait is not None
@@ -737,9 +744,10 @@ def _ensure_daemon(wait=None, name=None, env=None):
         )
 
     import subprocess, sys
-    startup_wait, approval_wait = _daemon_wait_windows(wait, local)
-    # Remote/CDP daemons retain the normal 60s startup bound. Only a local
-    # Chrome handshake displaying the per-connection approval sheet removes a
+    may_ask_allow = _may_ask_allow(env)
+    startup_wait, approval_wait = _daemon_wait_windows(wait, may_ask_allow)
+    # Remote daemons retain the normal 60s startup bound. Only a handshake
+    # with a Chrome of this machine displaying the per-connection approval sheet removes a
     # default caller's deadline, so Browser Use cloud startup is unaffected.
     launched_browser = None
     opened_inspect = False
@@ -776,7 +784,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
             stderr_sink.close()
         spawned = time.monotonic()
         deadline = spawned + startup_wait
-        hinted = not local
+        hinted = not may_ask_allow
         approval_waiting = False
         pending_died = False
         while deadline is None or time.monotonic() < deadline:
@@ -791,9 +799,12 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 pending_died = True
                 break
             log_tail = _log_tail(name) or ""
-            if local and not approval_waiting and log_tail.startswith("handshake-wait"):
+            if may_ask_allow and log_tail.startswith("handshake-wait"):
                 approval_waiting = True
                 deadline = None if approval_wait is None else max(deadline, spawned + approval_wait)
+            elif deadline is None and not local:
+                # Clicked, or the line was an earlier daemon's: nobody has to act any more, so a hang must end.
+                deadline = time.monotonic() + startup_wait
             if not hinted and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
                 daemon_name = name or NAME
                 approve_command = (
@@ -813,12 +824,14 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 hinted = True
             time.sleep(0.2)
         msg = _log_tail(name) or ""
-        if not local and pending_died and p is None:
+        permission_wait = may_ask_allow and (msg.startswith("handshake-wait") or _needs_chrome_permission_popup(msg))
+        # Its handshake may have shown a dialog, even when it never logged handshake-wait.
+        asked = approval_waiting or permission_wait or (may_ask_allow and "handshake failed" in msg)
+        if not local and pending_died and p is None and not asked:
             # The daemon we waited on was one that was exiting (killed a moment before, not yet a
             # zombie): nothing of ours failed, so start our own instead of raising its last log line.
             continue
-        permission_wait = local and (msg.startswith("handshake-wait") or _needs_chrome_permission_popup(msg))
-        if local and pending_died:
+        if pending_died and (local or permission_wait):
             # Serialize cleanup with publishers and remove only the generation
             # we observed. Another waiter may already have published a healthy
             # successor while this caller was leaving its wait loop.
@@ -845,7 +858,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
                     continue  # a concurrent caller published a successor
                 launched_browser = _launch_and_wait_for_browser(name)
             continue
-        if local and msg.startswith("handshake-wait"):
+        if may_ask_allow and msg.startswith("handshake-wait"):
             # Leave it running: this daemon's connection is what holds the popup
             # on screen. Killing it dropped the popup and the retry raised a new
             # one, which is how a single approval turned into an endless prompt.
@@ -853,7 +866,7 @@ def _ensure_daemon(wait=None, name=None, env=None):
                 "permission-blocked: Chrome's Allow popup is still open and the pending daemon was left running. "
                 "Approve that exact popup; browser-harness did not retry or create another connection."
             )
-        if local and _needs_chrome_permission_popup(msg):
+        if may_ask_allow and _needs_chrome_permission_popup(msg):
             print(
                 'browser-harness: Chrome is asking "Allow remote debugging?". '
                 "Approve that exact popup; no replacement connection was started.",
