@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -11,6 +12,8 @@ from pathlib import Path
 from . import _ipc as ipc
 from . import auth
 from . import paths
+from .cdp_urls import cdp_path
+from .naming import cli_name
 
 
 def _process_start_time(pid):
@@ -31,6 +34,7 @@ def _process_start_time(pid):
     """
     if type(pid) is not int or pid <= 0:
         return None
+    _reap(pid)
     if sys.platform.startswith("linux"):
         try:
             with open(f"/proc/{pid}/stat", "rb") as f:
@@ -41,19 +45,23 @@ def _process_start_time(pid):
         # everything after the LAST `)` and index from there.
         try:
             tail = raw[raw.rindex(")") + 2:].split()
+            if tail[0] in ("Z", "X"):  # exited, not yet reaped by its parent: dead, never "still starting"
+                return None
             return tail[19]  # starttime is field 22 (0-indexed: 21 - skipped 2 = 19)
         except (ValueError, IndexError):
             return None
     if sys.platform == "darwin":
         try:
             out = subprocess.check_output(
-                ["ps", "-o", "lstart=", "-p", str(pid)],
+                ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
                 stderr=subprocess.DEVNULL, timeout=2,
             )
         except (subprocess.SubprocessError, OSError):
             return None
-        s = out.decode("ascii", errors="replace").strip()
-        return s or None
+        state, _, s = out.decode("ascii", errors="replace").strip().partition(" ")
+        if state.startswith("Z"):  # a zombie: exited, not yet reaped
+            return None
+        return s.strip() or None
     if sys.platform == "win32":
         # Windows users running a remote daemon hit the same slow-shutdown
         # window as POSIX (stop_remote() PATCHes api.browser-use.com after
@@ -104,6 +112,23 @@ def _process_start_time(pid):
     return None
 
 
+def _reap(pid):
+    """Reap pid if it is a child of this process that has exited.
+
+    ensure_daemon() drops the Popen of the daemon it spawns, so a daemon that
+    crashed or was killed stays a zombie of its spawner (browser-use, an MCP
+    server) until reaped. A zombie keeps its pid and start time: it looked like
+    a daemon "still starting", and the next ensure_daemon() waited 60 s for it.
+    A live child, or a pid that is not our child, is left alone.
+    """
+    if sys.platform == "win32":
+        return
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
 def _load_env():
     repo_root = Path(__file__).resolve().parents[2]
     workspace = paths.workspace_dir()
@@ -137,6 +162,182 @@ def _log_tail(name):
         return ipc.log_path(name or NAME).read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1]
     except (FileNotFoundError, IndexError, OSError):
         return None
+
+
+def _is_daemon_process(pid):
+    """Best effort: does `pid` look like one of our daemons?
+
+    Guards against pid reuse — a dead daemon's number can be handed to an
+    unrelated process, and treating that as parked would make every caller wait
+    instead of spawning. Where the check cannot run (Windows, no ps) we fall
+    back to the log-freshness guard rather than blocking startup.
+    """
+    command = (
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"]
+        if sys.platform == "win32"
+        else ["ps", "-o", "command=", "-p", str(pid)]
+    )
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=2)
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    out = result.stdout
+    if not out.strip():
+        return False
+    return "browser_harness" in out
+
+
+def _pending_pid_record(path):
+    """Read a parent-published PID plus process-start fingerprint."""
+    try:
+        raw = path.read_text()
+        try:
+            record = json.loads(raw)
+            pid = int(record["pid"])
+            fingerprint = record.get("started")
+        except (json.JSONDecodeError, TypeError, KeyError):
+            fields = raw.split()
+            pid = int(fields[0])
+            fingerprint = None
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        return None
+    if pid <= 0:
+        return None
+    if fingerprint is not None:
+        current = _process_start_time(pid)
+        return pid if current is not None and current == fingerprint else None
+    return pid if _is_daemon_process(pid) else None
+
+
+def _fingerprinted_pending_generation(path):
+    """Return (PID, start fingerprint) only while that generation is alive."""
+    try:
+        record = json.loads(path.read_text())
+        pid = record["pid"]
+        fingerprint = record.get("started")
+    except (FileNotFoundError, OSError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+    if type(pid) is not int or not 0 < pid < (1 << 31) or fingerprint is None:
+        return None
+    current = _process_start_time(pid)
+    return (pid, fingerprint) if current is not None and current == fingerprint else None
+
+
+def _fingerprinted_pending_pid(path):
+    generation = _fingerprinted_pending_generation(path)
+    return generation[0] if generation is not None else None
+
+
+def _pid_number(path):
+    """Read only the PID field, without treating it as a trusted identity."""
+    try:
+        raw = path.read_text()
+        try:
+            return int(json.loads(raw)["pid"])
+        except (json.JSONDecodeError, TypeError, KeyError):
+            return int(raw.split()[0])
+    except (FileNotFoundError, OSError, ValueError, IndexError):
+        return None
+
+
+def _publish_pid(path, pid):
+    fingerprint = _process_start_time(pid)
+    value = json.dumps({"pid": pid, "started": fingerprint}, sort_keys=True, separators=(",", ":"))
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+    tmp.write_text(value)
+    os.replace(tmp, path)
+
+
+def _parked_daemon_pid(name=None):
+    """PID of a daemon whose handshake is still parked on Chrome's Allow popup.
+
+    A parked daemon has no IPC socket yet, so daemon_alive() and identify() both
+    say "nothing there" and every caller used to spawn a sibling, raising a
+    second popup and truncating the first daemon's log. The pid file plus a
+    fresh `handshake-wait` breadcrumb identify it without needing IPC.
+    """
+    if not (_log_tail(name) or "").startswith("handshake-wait"):
+        return None
+    pid = _pending_pid_record(ipc.pid_path(name or NAME))
+    if pid is None:
+        return None
+    return pid
+
+
+def _starting_daemon_pid(name=None):
+    """PID of a daemon child in the short gap before it writes handshake-wait."""
+    path = ipc.pid_path(name or NAME)
+    try:
+        pid = _pending_pid_record(path)
+    except OSError:
+        return None
+    return pid
+
+
+class _spawn_lock:
+    """Only one process spawns a daemon at a time.
+
+    Two cold invocations that both miss the parked check would otherwise open
+    two connections and raise two popups, which is the bug this file is fixing.
+    Best effort: if the lock cannot be taken we still proceed, because failing
+    to start is worse than an extra popup.
+    """
+
+    def __init__(self, name=None, timeout=30.0):
+        self.path = ipc.pid_path(name or NAME).with_suffix(".spawnlock")
+        self.timeout = timeout
+        self.fd = None
+
+    def _try_lock(self):
+        if sys.platform == "win32":
+            import msvcrt
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __enter__(self):
+        deadline = time.time() + self.timeout
+        self.fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        if os.fstat(self.fd).st_size == 0:
+            os.write(self.fd, b"1")
+        while True:
+            if self._try_lock():
+                return self
+            if time.time() >= deadline:
+                os.close(self.fd)
+                self.fd = None
+                return self
+            time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    os.lseek(self.fd, 0, os.SEEK_SET)
+                    msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        return False
 
 
 def _needs_chrome_remote_debugging_prompt(msg):
@@ -180,10 +381,34 @@ def _is_local_chrome_mode(env=None):
     )
 
 
+def _daemon_wait_windows(wait, local):
+    """Return normal startup and Chrome-approval wait windows in seconds."""
+    explicit_wait = wait is not None
+    startup_wait = float(wait) if explicit_wait else 60.0
+    approval_wait = None if local and not explicit_wait else startup_wait
+    return startup_wait, approval_wait
+
+
 def daemon_alive(name=None):
     # Ping handshake (not a bare connect) so a stale .port file + port reuse
     # after a daemon crash doesn't make us mistake an unrelated listener for ours.
     return ipc.ping(name or NAME, timeout=1.0)
+
+
+def _ping(name=None):
+    """The live daemon's ping reply, or {} when unreachable."""
+    c = None
+    try:
+        c, token = ipc.connect(name or NAME, timeout=1.0)
+        # `keep` tells a provisioned daemon that its clients require it, so it never idle-exits.
+        response = ipc.request(c, token, {"meta": "ping", "owner": ipc.owner(),
+                                          "keep": os.environ.get("BH_REQUIRE_EXISTING_DAEMON") == "1"})
+        return response if isinstance(response, dict) else {}
+    except (FileNotFoundError, ConnectionRefusedError, TimeoutError, socket.timeout, OSError, ValueError):
+        return {}
+    finally:
+        if c:
+            c.close()
 
 
 def daemon_browser_kind(name=None):
@@ -191,27 +416,82 @@ def daemon_browser_kind(name=None):
 
     None covers unreachable daemons and pre-browser_kind daemons still running
     from an older version."""
-    c = None
-    try:
-        c, token = ipc.connect(name or NAME, timeout=1.0)
-        response = ipc.request(c, token, {"meta": "ping"})
-        kind = response.get("browser_kind") if isinstance(response, dict) else None
-        return kind if kind in {"cloud", "cdp", "local"} else None
-    except (FileNotFoundError, ConnectionRefusedError, TimeoutError, socket.timeout, OSError, ValueError):
+    kind = _ping(name).get("browser_kind")
+    return kind if kind in {"cloud", "cdp", "local"} else None
+
+
+def daemon_deny_mode(name=None):
+    """BH_CDP_DENY mode a live daemon reports ('tokens' or None). None also for
+    unreachable daemons and daemons from before the mode was reported."""
+    mode = _ping(name).get("cdp_deny")
+    return mode if mode == "tokens" else None
+
+
+def required_deny_mode(name=None, env=None):
+    """'tokens' when the caller's env sets BH_CDP_DENY=tokens or this daemon name
+    was last started in tokens mode (its sticky marker); BH_CDP_DENY=off opts out.
+    The marker is per BU_NAME: another name's tokens mode never applies here."""
+    v = {**os.environ, **(env or {})}.get("BH_CDP_DENY", "").strip().lower()
+    if v == "tokens":
+        return "tokens"
+    if v == "off":
         return None
-    finally:
-        if c:
-            c.close()
+    if v:  # a typo never reuses an unprotected daemon (the daemon refuses to start with it too)
+        raise ValueError(f"BH_CDP_DENY={v!r} is not supported; use 'tokens', 'off', or leave it unset")
+    return "tokens" if ipc.deny_path(name or NAME).exists() else None
+
+
+def check_deny_mode(name=None, env=None):
+    """Fail closed when tokens mode is required but the live daemon runs without it.
+    The mode is the daemon's, so it covers every owner that shares the daemon."""
+    required = required_deny_mode(name, env)
+    if required and daemon_deny_mode(name) != required:
+        raise RuntimeError(
+            f"daemon {name or NAME!r} is running without BH_CDP_DENY={required}; "
+            "stop it (browser-harness --reload) and retry so it restarts protected"
+        )
+
+
+def _restart_if_outdated(name=None, may_restart=True):
+    """A client on the same protocol just uses the daemon. An older daemon is stopped only
+    when it is a local-Chrome one nobody else uses: a CDP or Cloud daemon would come back
+    on this caller's browser, not its own. A newer daemon is never stopped by an older client."""
+    ping = _ping(name)
+    have, kind = ping.get("protocol", 1), ping.get("browser_kind")
+    if not ping.get("pong") or have == ipc.PROTOCOL:  # an unanswered ping is no reason to drop a healthy connection
+        return False
+    if have > ipc.PROTOCOL:
+        why, fix = "it is newer than this client", "Update browser-harness (browser-harness --update)."
+    elif not may_restart:
+        why, fix = "it must stay as provisioned", "Have its orchestrator restart it."
+    elif kind != "local":
+        why = "its Cloud browser would stop" if kind == "cloud" else "only its starter knows which browser it drives"
+        fix = "Stop it with browser-harness --reload and start it again the way it was started."
+    elif ping.get("active"):
+        why, fix = "other agents are using it", "Retry when they finish, or run browser-harness --reload."
+    else:
+        restart_daemon(name)
+        return True
+    raise RuntimeError(
+        f"daemon-outdated: daemon {name or NAME!r} speaks protocol {have}, this client {ipc.PROTOCOL}. "
+        f"It was not restarted because {why}. Nothing was sent. {fix}"
+    )
+
+
+def _check_same_browser(name=None):
+    """A daemon reached by name must drive the browser BU_CDP_URL/BU_CDP_WS points at."""
+    if not (os.environ.get("BU_CDP_WS") or os.environ.get("BU_CDP_URL")):
+        return
+    have, want = _ping(name).get("endpoint"), ipc.endpoint_label()
+    if have and have != want:
+        raise RuntimeError(
+            f"browser-mismatch: daemon {name or NAME!r} drives {have}, but BU_CDP_URL/BU_CDP_WS points at {want}. "
+            "Nothing was sent. Use another BU_NAME, or run --reload to reconnect this one."
+        )
 
 
 def _daemon_endpoint_names():
-    # BH_RUNTIME_DIR isolates one daemon per dir → no filename-prefix discovery,
-    # just check whether our local endpoint exists. Without BH_RUNTIME_DIR, or
-    # with BH_RUNTIME_DIR_SHARED=1, _RUNTIME is shared and we glob `bu-*.<suffix>`
-    # to find every daemon in that runtime dir.
     suffix = ".port" if ipc.IS_WINDOWS else ".sock"
-    if ipc.BH_RUNTIME_DIR and not ipc.BH_RUNTIME_DIR_SHARED:
-        return [NAME] if (ipc._RUNTIME / f"bu{suffix}").exists() else []
     names = []
     for p in sorted(ipc._RUNTIME.glob(f"bu-*{suffix}")):
         raw = p.name[3:-len(suffix)]
@@ -227,7 +507,7 @@ def _daemon_browser_connection(name):
     c = None
     try:
         c, token = ipc.connect(name, timeout=1.0)
-        response = ipc.request(c, token, {"meta": "connection_status"})
+        response = ipc.request(c, token, {"meta": "connection_status", "owner": ipc.owner()})
         if "error" in response:
             return None
         page = response.get("page")
@@ -239,6 +519,11 @@ def _daemon_browser_connection(name):
     finally:
         if c:
             c.close()
+
+
+def daemon_browser_ready(name=None):
+    """Whether the selected daemon has a healthy attached browser connection."""
+    return _daemon_browser_connection(name or NAME) is not None
 
 
 def browser_connections():
@@ -311,7 +596,7 @@ def _snap_linux_headless_doc_url():
 def run_doctor_fix_snap():
     """Print steps to replace Snap Chromium with a native Chrome for CDP. Always exit 0."""
     doc = _snap_linux_headless_doc_url()
-    print("browser-harness doctor --fix-snap")
+    print(f"{cli_name()} doctor --fix-snap")
     print()
     print("Snap-packaged Chromium cannot expose DevTools the way browser-harness needs.")
     print(f"Full background: {doc}")
@@ -327,14 +612,80 @@ def run_doctor_fix_snap():
     print()
     print("3. Launch Chrome from that path (Way 2) or open Chrome normally (Way 1),")
     print("   enable remote debugging per install.md, then verify:")
-    print("   browser-harness --doctor")
+    print(f"   {cli_name()} --doctor")
     print()
     return 0
 
 
-def ensure_daemon(wait=60.0, name=None, env=None):
+def _check_cdp_endpoint(name, env):
+    """Raise when the caller names a BU_CDP_URL/WS that the live daemon is not attached to.
+
+    Without this, two callers sharing a BU_NAME (e.g. 'default') silently drive one
+    browser. No explicit endpoint, a cloud daemon (its BU_CDP_WS is internal, an exported
+    BU_CDP_URL is not a request for another browser), or an older daemon that does not
+    report its endpoint, attaches."""
+    m = {**os.environ, **(env or {})}  # same precedence as the daemon: merged env, WS before URL
+    want = m.get("BU_CDP_WS") or m.get("BU_CDP_URL")
+    if not want:
+        return
+    c = None
+    try:
+        c, token = ipc.connect(name or NAME, timeout=1.0)
+        resp = ipc.request(c, token, {"meta": "ping"})
+    except (OSError, ValueError):
+        return
+    finally:
+        if c:
+            c.close()
+    cdp = resp.get("cdp") if isinstance(resp, dict) and resp.get("browser_kind") != "cloud" else None
+    if not isinstance(cdp, dict) or not isinstance(cdp.get("keys"), list) or not cdp["keys"]:
+        return
+    from .daemon import _cdp_keys, _safe_connection_label
+    if _cdp_keys(want)[0] in cdp["keys"]:
+        return
+    n, have, asked = name or NAME, str(cdp.get("label") or "<unknown>"), _safe_connection_label(want)
+    if asked == have:
+        asked += " (different endpoint)"
+    raise RuntimeError(
+        f"cdp-mismatch: daemon {n!r} is attached to {have}, not {asked}; "
+        f"use another BU_NAME for this browser, or replace it with `BU_NAME={n} browser-harness --reload` / restart_daemon({n!r})"
+    )
+
+
+def _approve_command(name=None):
+    daemon_name = name or NAME
+    return "browser-harness mac-approve" if daemon_name == "default" else f"BU_NAME={daemon_name} browser-harness mac-approve"
+
+
+def _launch_and_wait_for_browser(name=None):
+    """Launch the browser in the background and wait up to 15 s for it to exist."""
+    import sys
+    launched = _launch_browser()
+    if launched is None:
+        raise RuntimeError(
+            "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
+        )
+    hint = f"click Allow or run `{_approve_command(name)}`" if sys.platform == "darwin" else "click Allow"
+    print(f'browser-harness: Chrome isn\'t running — launching it in the background. If Chrome shows an "Allow remote debugging?" popup, {hint}.', file=sys.stderr)
+    from .daemon import supported_browser_running
+    boot_deadline = time.time() + 15
+    while time.time() < boot_deadline and not supported_browser_running():
+        time.sleep(0.3)
+    return launched
+
+
+def ensure_daemon(wait=None, name=None, env=None):
     """Idempotent. Self-heals stale daemon, closed Chrome (launches it), cold
-    Chrome, and missing Allow on chrome://inspect."""
+    Chrome, and missing Allow on chrome://inspect. Never replaces a name bound
+    to a remote browser with a local Chrome daemon. Refuses to hand back a daemon
+    running without a required BH_CDP_DENY mode."""
+    _ensure_daemon(wait=wait, name=name, env=env)
+    check_deny_mode(name, env)
+
+
+def _ensure_daemon(wait=None, name=None, env=None):
+    daemon_name = name or NAME
+    local = _is_local_chrome_mode(env)
     if daemon_alive(name):
         # Stale daemons accept connects AND reply to meta:* (pure Python) even when the
         # CDP WS to Chrome is dead — probe with a real CDP call and require "result".
@@ -343,16 +694,54 @@ def ensure_daemon(wait=60.0, name=None, env=None):
         for last in (False, True):
             try:
                 s, token = ipc.connect(name or NAME, timeout=3.0)
-                resp = ipc.request(s, token, {"method": "Target.getTargets", "params": {}})
-                if "result" in resp: return
+                try:
+                    # Skip serializing every tab. Retry unfiltered for endpoints without TargetFilter.
+                    params = {} if last else {"filter": [{"exclude": True}]}
+                    resp = ipc.request(s, token, {"method": "Target.getTargets", "params": params, "owner": ipc.owner()})
+                finally:
+                    s.close()
             except Exception:
-                pass
+                resp = {}
+            if isinstance(resp, dict) and "result" in resp:
+                _check_same_browser(name)
+                _check_cdp_endpoint(name, env)
+                if not _restart_if_outdated(name):
+                    return
+                break
             if not last: time.sleep(0.5)
-        restart_daemon(name)
+        else:
+            browser_kind = daemon_browser_kind(name)
+            if browser_kind in {"cloud", None}:
+                # A failed CDP probe can be temporary. Shutdown destroys the Cloud
+                # session; this caller may not have its transport to reconnect.
+                # Unknown kind may also own a Cloud browser. Leave cleanup explicit.
+                raise RuntimeError(
+                    f"daemon {name or NAME!r} is unhealthy; existing browser preserved. "
+                    f"Retry after it recovers, or explicitly stop_remote_daemon({name or NAME!r}) "
+                    "when finished; the Cloud browser still bills until stopped or timed out."
+                )
+            prior = ipc.read_remote_marker(daemon_name) or {}
+            restart_daemon(name)
+            if local and browser_kind != "local":
+                # Stopping cleared the marker; keep the name bound so this and every
+                # later local-mode call fails closed instead of using local Chrome.
+                ipc.write_remote_marker(daemon_name, browser_kind, prior.get("browser_id"))
+    if local and (marker := ipc.read_remote_marker(daemon_name)) is not None:
+        what = " ".join(str(v) for v in (marker.get("kind"), marker.get("browser_id")) if v) or "unknown"
+        raise RuntimeError(
+            f"remote-browser-ended: daemon {daemon_name!r} was attached to a remote browser ({what}) "
+            "that is gone (cloud timeout, browser stopped, or daemon exited). browser-harness will not "
+            "fall back to local Chrome under this name. Start a new one with "
+            f"start_remote_daemon({daemon_name!r}), or run restart_daemon({daemon_name!r}) "
+            f"(CLI: BU_NAME={daemon_name} browser-harness --reload) to use local Chrome under this name."
+        )
 
     import subprocess, sys
-    local = _is_local_chrome_mode(env)
-    launched_browser = False
+    startup_wait, approval_wait = _daemon_wait_windows(wait, local)
+    # Remote/CDP daemons retain the normal 60s startup bound. Only a local
+    # Chrome handshake displaying the per-connection approval sheet removes a
+    # default caller's deadline, so Browser Use cloud startup is unaffected.
+    launched_browser = None
     opened_inspect = False
     for _ in range(3):
         e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
@@ -360,57 +749,136 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             stderr_sink = open(ipc.log_path(name or NAME), "ab")
         except OSError:
             stderr_sink = subprocess.DEVNULL
-        p = subprocess.Popen(
-            [sys.executable, "-m", "browser_harness.daemon"],
-            env=e, stdout=subprocess.DEVNULL, stderr=stderr_sink, **ipc.spawn_kwargs(),
-        )
+        # One spawner per daemon name, for every browser kind: agents starting
+        # together share one daemon and one browser connection (one Allow), and two
+        # cold callers asking one name for two browsers cannot steal each other's
+        # socket; the loser gets cdp-mismatch.
+        with _spawn_lock(name, timeout=startup_wait) as lock:
+            if lock.fd is None:
+                raise RuntimeError("daemon-starting: another browser-harness daemon is still starting; retry later")
+            if daemon_alive(name):
+                if stderr_sink is not subprocess.DEVNULL:
+                    stderr_sink.close()
+                _check_cdp_endpoint(name, env)
+                return
+            ipc.sweep_dead_endpoints()
+            pending_pid = _parked_daemon_pid(name) or _starting_daemon_pid(name)
+            if pending_pid:
+                p = None
+            else:
+                p = subprocess.Popen(
+                    [sys.executable, "-m", "browser_harness.daemon"],
+                    env=e, stdout=subprocess.DEVNULL, stderr=stderr_sink, **ipc.spawn_kwargs(),
+                )
+                _publish_pid(ipc.pid_path(name or NAME), p.pid)
+                pending_pid = p.pid
         if stderr_sink is not subprocess.DEVNULL:
             stderr_sink.close()
-        spawned = time.time()
-        deadline = spawned + wait
+        spawned = time.monotonic()
+        deadline = spawned + startup_wait
         hinted = not local
-        while time.time() < deadline:
-            if daemon_alive(name): return
-            if p.poll() is not None: break
-            if not hinted and time.time() - spawned > 2 and (_log_tail(name) or "").startswith("handshake-wait"):
-                print('browser-harness: Chrome is asking "Allow remote debugging?" — click Allow to continue.', file=sys.stderr)
+        approval_waiting = False
+        pending_died = False
+        while deadline is None or time.monotonic() < deadline:
+            if daemon_alive(name):
+                _cleanup_unattached_browser_launch(launched_browser)
+                _check_cdp_endpoint(name, env)  # a concurrent caller may have won the name with another browser
+                return
+            if p is not None and p.poll() is not None:
+                pending_died = True
+                break
+            if p is None and pending_pid and _pending_pid_record(ipc.pid_path(name or NAME)) != pending_pid:
+                pending_died = True
+                break
+            log_tail = _log_tail(name) or ""
+            if local and not approval_waiting and log_tail.startswith("handshake-wait"):
+                approval_waiting = True
+                deadline = None if approval_wait is None else max(deadline, spawned + approval_wait)
+            if not hinted and time.monotonic() - spawned > 2 and log_tail.startswith("handshake-wait"):
+                daemon_name = name or NAME
+                approve_command = (
+                    "browser-harness mac-approve"
+                    if daemon_name == "default"
+                    else f"BU_NAME={daemon_name} browser-harness mac-approve"
+                )
+                action = (
+                    f"run `{approve_command}` in another shell or click Allow"
+                    if sys.platform == "darwin"
+                    else "click Allow"
+                )
+                print(
+                    f'browser-harness: Chrome is asking "Allow remote debugging?" — {action} to continue.',
+                    file=sys.stderr,
+                )
                 hinted = True
             time.sleep(0.2)
         msg = _log_tail(name) or ""
+        if not local and pending_died and p is None:
+            # The daemon we waited on was one that was exiting (killed a moment before, not yet a
+            # zombie): nothing of ours failed, so start our own instead of raising its last log line.
+            continue
+        permission_wait = local and (msg.startswith("handshake-wait") or _needs_chrome_permission_popup(msg))
+        if local and pending_died:
+            # Serialize cleanup with publishers and remove only the generation
+            # we observed. Another waiter may already have published a healthy
+            # successor while this caller was leaving its wait loop.
+            with _spawn_lock(name, timeout=1.0) as cleanup_lock:
+                if cleanup_lock.fd is not None and _pid_number(ipc.pid_path(name or NAME)) == pending_pid:
+                    try:
+                        ipc.pid_path(name or NAME).unlink()
+                    except FileNotFoundError:
+                        pass
+            if permission_wait:
+                # A denied/expired approval may already have dropped its sheet.
+                # Never auto-spawn a replacement here: that would immediately
+                # create another Chrome prompt and recreate the retry loop.
+                raise RuntimeError(
+                    "permission-blocked: the pending Chrome connection ended before approval; "
+                    "browser-harness did not retry or create another connection."
+                )
+            if launched_browser is None and _chrome_not_running(msg):
+                # Cold start (#786): with no browser running the daemon exits on
+                # its first liveness check, so the chrome-not-running rescue
+                # below (which needs a live daemon) never ran and three doomed
+                # respawns ended in "didn't come up". Launch the browser here.
+                if _pid_number(ipc.pid_path(name or NAME)) not in (None, pending_pid):
+                    continue  # a concurrent caller published a successor
+                launched_browser = _launch_and_wait_for_browser(name)
+            continue
         if local and msg.startswith("handshake-wait"):
-            restart_daemon(name)
+            # Leave it running: this daemon's connection is what holds the popup
+            # on screen. Killing it dropped the popup and the retry raised a new
+            # one, which is how a single approval turned into an endless prompt.
             raise RuntimeError(
-                "permission-blocked: Chrome's Allow popup was not clicked in time -- wait for the user to click Allow, then retry."
+                "permission-blocked: Chrome's Allow popup is still open and the pending daemon was left running. "
+                "Approve that exact popup; browser-harness did not retry or create another connection."
             )
         if local and _needs_chrome_permission_popup(msg):
-            print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
-            restart_daemon(name)
-            raise RuntimeError(
-                "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
+            print(
+                'browser-harness: Chrome is asking "Allow remote debugging?". '
+                "Approve that exact popup; no replacement connection was started.",
+                file=sys.stderr,
             )
-        if local and not launched_browser and _chrome_not_running(msg):
+            raise RuntimeError(
+                "permission-blocked: Chrome did not approve the connection; browser-harness did not retry or create another connection."
+            )
+        if local and launched_browser is None and _chrome_not_running(msg):
             # Chrome is closed — launch the browser and retry
-            launched_browser = True
             restart_daemon(name)
-            if not _launch_browser():
-                raise RuntimeError(
-                    "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
-                )
-            print("browser-harness: Chrome isn't running — launching it. If Chrome shows an \"Allow remote debugging?\" popup, click Allow.", file=sys.stderr)
-            from .daemon import supported_browser_running
-            boot_deadline = time.time() + 15
-            while time.time() < boot_deadline and not supported_browser_running():
-                time.sleep(0.3)
+            launched_browser = _launch_and_wait_for_browser(name)
             continue
         if local and not opened_inspect and _needs_chrome_remote_debugging_prompt(msg):
             opened_inspect = True
             from .daemon import remote_debugging_toggle_profiles, remote_debugging_user_enabled
             if remote_debugging_user_enabled():
                 # chrome://inspect toggle is already on — connection died
-                print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
-                restart_daemon(name)
+                print(
+                    'browser-harness: Chrome is asking "Allow remote debugging?". '
+                    "Approve that exact popup; no replacement connection was started.",
+                    file=sys.stderr,
+                )
                 raise RuntimeError(
-                    "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
+                    "permission-blocked: Chrome did not approve the connection; browser-harness did not retry or create another connection."
                 )
             restart_daemon(name)
             _open_chrome_inspect_once()
@@ -426,6 +894,32 @@ def ensure_daemon(wait=60.0, name=None, env=None):
                 "Retry after the user confirms; do not retry before."
             )
         raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
+    raise RuntimeError(f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
+
+
+def require_existing_daemon(name=None):
+    """Require a healthy existing daemon without spawning or reconnecting.
+
+    Trusted orchestrators use this after they provision a scoped CDP transport.
+    Failing closed prevents a later CLI call from silently discovering a
+    different local Chrome when that orchestrator-owned daemon dies.
+    """
+    daemon_name = name or NAME
+    if not daemon_alive(daemon_name):
+        raise RuntimeError(f"required daemon {daemon_name!r} is not running")
+    try:
+        s, token = ipc.connect(daemon_name, timeout=3.0)
+        try:
+            resp = ipc.request(s, token, {"method": "Target.getTargets", "params": {}, "owner": ipc.owner()})
+        finally:
+            s.close()
+    except Exception as exc:
+        raise RuntimeError(f"required daemon {daemon_name!r} is unhealthy: {exc}") from exc
+    if not isinstance(resp, dict) or "result" not in resp:
+        raise RuntimeError(f"required daemon {daemon_name!r} failed its CDP health check")
+    _check_same_browser(daemon_name)
+    _restart_if_outdated(daemon_name, may_restart=False)
+    check_deny_mode(daemon_name)
 
 
 def stop_remote_daemon(name="remote"):
@@ -439,25 +933,43 @@ def stop_remote_daemon(name="remote"):
     # restarts anything on its own; a follow-up `browser-harness`
     # call would auto-spawn a fresh one via ensure_daemon(). That
     # "run-it-again-to-restart" workflow is why it was named that way.
-    restart_daemon(name)
+    marker = ipc.read_remote_marker(name)
+    if marker and marker.get("browser_id") and not ipc.ping(name, timeout=1.0):
+        # The daemon died without stopping its browser (e.g. SIGKILL); the
+        # marker still knows which browser to stop.
+        _stop_cloud_browser(marker["browser_id"], strict=True)
+        restart_daemon(name)
+        return
+    restart_daemon(name, require_clean=True)
 
 
-def restart_daemon(name=None):
+def restart_daemon(name=None, require_clean=False):
     """Best-effort daemon shutdown + socket/pid cleanup.
 
     Name is historical: callers typically follow this with another
     `browser-harness` invocation, which auto-spawns a fresh daemon via
     ensure_daemon(). The function itself only stops.
 
-    Identity is verified via ipc.identify() before any process signal, so
-    a stale pid file whose number has been reused by an unrelated process
-    is never SIGTERM'd. If the daemon is unreachable, we just clean up the
-    pid file and socket and return — never escalate to a kill-by-pid-file.
+    With require_clean=True, an unavailable daemon or any response other than
+    {"ok": true} raises before endpoint cleanup or process termination.
+
+    Ready-daemon identity is verified via ipc.identify() before any process
+    signal. A local daemon waiting on Chrome approval has no IPC socket yet;
+    `--reload` may stop that exact pending generation only when its atomically
+    published process-start fingerprint still matches. A stale or legacy PID
+    file is never trusted for signaling.
     """
     import signal
 
     name = name or NAME
-    pid_path = str(ipc.pid_path(name))
+    pending_path = ipc.pid_path(name)
+    pid_path = str(pending_path)
+    pending_generation = None
+    pending_unverified = False
+    if (_log_tail(name) or "").startswith("handshake-wait"):
+        parked_pid = _parked_daemon_pid(name)
+        pending_generation = _fingerprinted_pending_generation(pending_path)
+        pending_unverified = parked_pid is not None and pending_generation is None
 
     # Two pieces of information are tracked separately:
     #   - daemon_pid: the daemon's self-reported PID, or None. Only daemons
@@ -469,6 +981,39 @@ def restart_daemon(name=None):
     #     while the process stayed alive.
     daemon_pid = ipc.identify(name, timeout=5.0)
     daemon_alive = daemon_pid is not None or ipc.ping(name, timeout=1.0)
+    if require_clean and not daemon_alive:
+        raise RuntimeError(f"daemon {name!r} is unavailable for required clean shutdown")
+    if not daemon_alive and pending_unverified:
+        raise RuntimeError(
+            f"pending daemon {name!r} is live but has no verifiable process fingerprint; "
+            "it was not signaled and its ownership records were preserved"
+        )
+    if not daemon_alive and pending_generation is not None:
+        with _spawn_lock(name, timeout=5.0) as owner_lock:
+            if owner_lock.fd is None:
+                raise RuntimeError(
+                    f"pending daemon {name!r} is changing ownership; it was not signaled"
+                )
+            current_generation = _fingerprinted_pending_generation(pending_path)
+            if current_generation != pending_generation:
+                raise RuntimeError(
+                    f"pending daemon {name!r} changed ownership; the successor was not signaled "
+                    "and its records were preserved"
+                )
+            if ipc.ping(name, timeout=0.2):
+                raise RuntimeError(
+                    f"pending daemon {name!r} became ready during cancellation; run --reload again"
+                )
+            try:
+                os.kill(pending_generation[0], signal.SIGTERM)
+            except (ProcessLookupError, OSError, SystemError, OverflowError):
+                pass
+            ipc.cleanup_endpoint(name)
+            try:
+                os.unlink(pid_path)
+            except FileNotFoundError:
+                pass
+        return
     # Snapshot the daemon's process start-time as a secondary identity check.
     # The IPC socket can disappear before the process exits (e.g. the shutdown
     # path tears down the socket and then waits on a slow remote `stop` PATCH),
@@ -479,16 +1024,34 @@ def restart_daemon(name=None):
     daemon_start = _process_start_time(daemon_pid)
 
     if daemon_alive:
+        c = None
         try:
-            c, token = ipc.connect(name, timeout=5.0)
-            ipc.request(c, token, {"meta": "shutdown"})
-            c.close()
-        except Exception:
-            pass
+            c, token = ipc.connect(name, timeout=50.0 if require_clean else 5.0)
+            response = ipc.request(c, token, {"meta": "shutdown"})
+            if require_clean and (
+                not isinstance(response, dict)
+                or response.get("ok") is not True
+                or bool(response.get("error"))
+            ):
+                error = response.get("error") if isinstance(response, dict) else None
+                raise RuntimeError(error or f"daemon {name!r} did not confirm clean shutdown")
+        except Exception as exc:
+            if require_clean:
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(
+                    f"daemon {name!r} did not confirm clean shutdown: {exc}"
+                ) from exc
+        finally:
+            if c is not None:
+                close = getattr(c, "close", None)
+                if close:
+                    close()
 
     if daemon_pid is not None:
         for _ in range(75):
             try:
+                _reap(daemon_pid)  # a zombie answers kill(0) until reaped
                 os.kill(daemon_pid, 0)
                 time.sleep(0.2)
             except (ProcessLookupError, OSError, SystemError, OverflowError):
@@ -514,6 +1077,7 @@ def restart_daemon(name=None):
                     pass
 
     ipc.cleanup_endpoint(name)
+    ipc.clear_remote_marker(name)
     try:
         os.unlink(pid_path)
     except FileNotFoundError:
@@ -531,17 +1095,25 @@ def _browser_use(path, method, body=None):
     return json.loads(urllib.request.urlopen(req, timeout=60).read() or b"{}")
 
 
-def _stop_cloud_browser(browser_id):
+def _stop_cloud_browser(browser_id, strict=False):
     if not browser_id:
-        return
-    try:
-        _browser_use(f"/browsers/{browser_id}", "PATCH", {"action": "stop"})
-    except BaseException:
-        pass
+        return True
+    last_error = None
+    for attempt in range(3):
+        try:
+            _browser_use(f"/browsers/{browser_id}", "PATCH", {"action": "stop"})
+            return True
+        except BaseException as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    if strict:
+        raise RuntimeError(f"failed to stop remote browser {browser_id}: {last_error}")
+    return False
 
 
 def _cdp_ws_from_url(cdp_url):
-    return json.loads(urllib.request.urlopen(f"{cdp_url}/json/version", timeout=15).read())["webSocketDebuggerUrl"]
+    return json.loads(urllib.request.urlopen(cdp_path(cdp_url, "/json/version"), timeout=15).read())["webSocketDebuggerUrl"]
 
 
 def _has_local_gui():
@@ -568,6 +1140,19 @@ def _show_live_url(url):
         print("(opened liveUrl in your default browser)", file=sys.stderr)
     except Exception as e:
         print(f"(couldn't auto-open: {e} — share the liveUrl with the user)", file=sys.stderr)
+
+
+def _should_show_remote_live_view():
+    """Whether Cloud provisioning should print and open its interactive live view."""
+    raw = os.environ.get("BH_OPEN_LIVE_URL")
+    if raw is None:
+        return True
+    value = raw.strip().lower()
+    if value in {"0", "false", "no", "off"}:
+        return False
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError("BH_OPEN_LIVE_URL must be one of: 1, true, yes, on, 0, false, no, off")
 
 
 def list_cloud_profiles():
@@ -621,10 +1206,19 @@ def start_remote_daemon(name="remote", profileName=None, **create_kwargs):
       customProxy      — {host, port, username, password, ignoreCertErrors}.
       browserScreenWidth / browserScreenHeight, allowResizing, enableRecording.
 
-    Returns the full browser dict including `liveUrl`. Prints the liveUrl and
-    auto-opens it locally when a GUI is detected, so the user can watch along."""
+    Returns the full browser dict including `liveUrl`. By default, prints that
+    URL and opens it locally when a GUI is detected. Set BH_OPEN_LIVE_URL to
+    0, false, no, or off (case-insensitive) to suppress only those display side
+    effects; the returned URL remains present."""
+    show_live_view = _should_show_remote_live_view()
     if daemon_alive(name):
         raise RuntimeError(f"daemon {name!r} already alive -- restart_daemon({name!r}) first")
+    stale = ipc.read_remote_marker(name) or {}
+    if stale.get("browser_id"):
+        # Its daemon died without stopping it (e.g. SIGKILL). The new daemon's
+        # marker would overwrite the only record of it, so stop it first.
+        _stop_cloud_browser(stale["browser_id"], strict=True)
+        ipc.clear_remote_marker(name)
     if profileName:
         if "profileId" in create_kwargs:
             raise RuntimeError("pass profileName OR profileId, not both")
@@ -635,10 +1229,17 @@ def start_remote_daemon(name="remote", profileName=None, **create_kwargs):
             name=name,
             env={"BU_CDP_WS": _cdp_ws_from_url(browser["cdpUrl"]), "BU_BROWSER_ID": browser["id"]},
         )
-    except BaseException:
-        _stop_cloud_browser(browser.get("id"))
+    except BaseException as start_error:
+        try:
+            _stop_cloud_browser(browser.get("id"), strict=True)
+        except BaseException as cleanup_error:
+            raise BaseExceptionGroup(
+                "remote daemon startup and cloud browser cleanup both failed",
+                [start_error, cleanup_error],
+            )
         raise
-    _show_live_url(browser.get("liveUrl"))
+    if show_live_view:
+        _show_live_url(browser.get("liveUrl"))
     return browser
 
 
@@ -710,10 +1311,19 @@ def _version():
 
 
 def _repo_dir():
-    """Return the repo root if this install is an editable git clone, else None."""
-    for p in Path(__file__).resolve().parents:
-        if (p / ".git").is_dir():
-            return p
+    """Return the repo root if this install is an editable git clone, else None.
+
+    Only the directories that could actually hold this package as source count:
+    the package's own parent (flat layout) and its grandparent (src layout).
+    Walking all the way up would claim any enclosing repository — a wheel
+    installed into a venv inside the user's project, or a tool install under a
+    dotfiles-managed $HOME — and run_update() would then `git pull` that repo
+    instead of upgrading browser-harness.
+    """
+    package = Path(__file__).resolve().parent
+    for candidate in (package.parent, package.parent.parent):
+        if (candidate / ".git").is_dir():
+            return candidate
     return None
 
 
@@ -779,9 +1389,23 @@ def check_for_update():
     return cur, latest, newer
 
 
+def _standalone_command():
+    """True when this process is the `browser-harness` console script, not an import or `python -m` from a host."""
+    import sys
+    name = os.path.basename(sys.argv[0] if sys.argv else "").lower()
+    return name in {"browser-harness", "browser-harness.exe", "browser-harness-script.py"}
+
+
 def print_update_banner(out=None):
     """Print the update banner to stderr once per day. Silent when up-to-date or offline."""
     import sys
+    if os.environ.get("BH_UPDATE_CHECK", "").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    # Only for someone who installed and runs the browser-harness command itself. Inside a host that pins it as a
+    # dependency (an embedding CLI sets BH_CLIENT; others run `python -m browser_harness.run`), telling the agent to
+    # run `--update -y` would upgrade a pinned package underneath that host.
+    if os.environ.get("BH_CLIENT") or not _standalone_command():
+        return
     out = out or sys.stderr
     cache = _cache_read()
     today = time.strftime("%Y-%m-%d")
@@ -817,6 +1441,7 @@ _BROWSER_LAUNCH = (
     ("chromium", "Chromium", ("chromium", "chromium-browser"), "chromium"),
     ("chrome", "Google Chrome", ("google-chrome-stable", "google-chrome"), "chrome"),
     ("edge", "Microsoft Edge", ("microsoft-edge", "microsoft-edge-stable"), "msedge"),
+    ("brave-origin", "Brave Origin", (), None),
     ("brave", "Brave Browser", ("brave-browser", "brave"), "brave"),
     ("arc", "Arc", (), None),
     ("dia", "Dia", (), None),
@@ -838,6 +1463,19 @@ def _browser_launch_spec(base):
     return _DEFAULT_LAUNCH
 
 
+def _browser_binary_matches_profile(binary, base):
+    """True when an explicit browser binary belongs to ``base``."""
+    name = Path(binary).name.lower().removesuffix(".exe")
+    mac_app, posix_cmds, win_target = _browser_launch_spec(base)
+    candidates = (mac_app, *posix_cmds, win_target)
+
+    def normalize(value):
+        return "".join(char for char in (value or "").lower() if char.isalnum())
+
+    normalized_name = normalize(name)
+    return any(normalized_name == normalize(candidate) for candidate in candidates)
+
+
 def _profile_directory_args(base):
     """Relaunch skips Chrome's profile picker"""
     if not base:
@@ -852,50 +1490,153 @@ def _profile_directory_args(base):
     return [f"--profile-directory={last}"]
 
 
+def _preenable_remote_debugging(base):
+    """Tick chrome://inspect's "Allow remote debugging for this browser instance"
+    in Local State while the browser is closed.
+
+    Chrome stores that checkbox as the application-wide pref
+    ``devtools.remote_debugging.user-enabled`` and starts its approval-mode
+    DevTools server on launch whenever the pref is true (chrome/browser/devtools/
+    remote_debugging_server.cc). Setting it before the relaunch removes the
+    "open chrome://inspect and tick the box" step; the per-connection Allow
+    dialog still appears, so the user keeps exactly one approval per Chrome run.
+    Only called from the relaunch path: a running Chrome rewrites Local State on
+    exit and would discard the edit. Only a never-set pref is filled in: an
+    explicit false means the person unticked the box. The file keeps its mode.
+    ``BH_PRESET_INSPECT_TOGGLE=0`` disables it. Returns True when it changed."""
+    if os.environ.get("BH_PRESET_INSPECT_TOGGLE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    local_state = Path(base) / "Local State"
+    try:
+        state = json.loads(local_state.read_text(encoding="utf-8"))
+        mode = local_state.stat().st_mode & 0o777
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    devtools = state.setdefault("devtools", {})
+    if not isinstance(devtools, dict):
+        return False
+    remote = devtools.setdefault("remote_debugging", {})
+    if not isinstance(remote, dict):
+        return False
+    if "user-enabled" in remote:
+        # True: nothing to do. False: the person unticked the box on purpose;
+        # that is their call, the harness only fills in a never-set pref.
+        return False
+    remote["user-enabled"] = True
+    tmp = local_state.with_name(local_state.name + ".bh-tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state))
+        os.chmod(tmp, mode)
+        os.replace(tmp, local_state)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
 def _launch_browser():
-    """Prefers the browser whose profile already has perm box checked"""
+    """Prefers the browser whose profile already has perm box checked.
+
+    Returns ``(process, profile)`` on success. ``process`` is available only
+    when we launched the browser directly; ``profile`` is the user-data dir we
+    expect that browser to use. The caller uses both to clean up a direct
+    launch that never becomes reachable over CDP.
+    """
     import platform, shutil, subprocess
     from .daemon import PROFILES, remote_debugging_toggle_profiles
 
+    enabled = remote_debugging_toggle_profiles()
+    known_profiles = enabled + [
+        base for base in PROFILES if base not in enabled and (base / "Local State").exists()
+    ]
+    system = platform.system()
     for key in ("BH_CHROME_PATH", "CHROME_PATH"):
         raw = (os.environ.get(key) or "").strip()
         if raw and Path(raw).expanduser().is_file():
             try:
-                subprocess.Popen(
-                    [str(Path(raw).expanduser())],
+                binary = Path(raw).expanduser()
+                process = subprocess.Popen(
+                    [str(binary)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **ipc.spawn_kwargs(),
                 )
-                return True
+                profile = next(
+                    (base for base in known_profiles if _browser_binary_matches_profile(binary, base)),
+                    None,
+                ) if system not in ("Darwin", "Windows") else None
+                return process, profile
             except (OSError, subprocess.SubprocessError):
                 # A path that exists but can't execute (permissions, wrong arch)
                 # must fall through to normal discovery, not abort
                 continue
 
-    enabled = remote_debugging_toggle_profiles()
     base = enabled[0] if enabled else next((b for b in PROFILES if (b / "Local State").exists()), None)
+    if base is not None and not enabled:
+        _preenable_remote_debugging(base)
     mac_app, posix_cmds, win_target = _browser_launch_spec(base) if base else _DEFAULT_LAUNCH
     profile_args = _profile_directory_args(base)
     try:
-        system = platform.system()
         if system == "Darwin":
-            cmd = ["open", "-a", mac_app] + (["--args"] + profile_args if profile_args else [])
+            # `-g`: launch in the background. Chrome's own "Allow remote debugging?"
+            # dialog activates its window once the daemon connects; the launch
+            # itself must not steal focus a second time.
+            cmd = ["open", "-g", "-a", mac_app] + (["--args"] + profile_args if profile_args else [])
             r = subprocess.run(cmd, timeout=10, check=False, capture_output=True)
             if r.returncode != 0 and mac_app != "Google Chrome":
                 # Different app → its profile dir may not match; launch plain
-                r = subprocess.run(["open", "-a", "Google Chrome"], timeout=10, check=False, capture_output=True)
-            return r.returncode == 0
+                # Chrome, and pre-tick its own profile, not the one chosen above.
+                chrome_root = Path.home() / "Library/Application Support/Google/Chrome"
+                if chrome_root not in enabled:
+                    _preenable_remote_debugging(chrome_root)
+                r = subprocess.run(["open", "-g", "-a", "Google Chrome"], timeout=10, check=False, capture_output=True)
+            return (None, base) if r.returncode == 0 else None
         if system == "Windows":
             # `start <name>` resolves browsers via App Paths without knowing the install dir
             subprocess.Popen(["cmd", "/c", "start", "", win_target or "chrome"] + profile_args, **ipc.spawn_kwargs())
-            return True
+            return None, base
         for cmd in posix_cmds or _DEFAULT_LAUNCH[1]:
             w = shutil.which(cmd)
             if w:
-                subprocess.Popen([w] + profile_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **ipc.spawn_kwargs())
-                return True
-        return False
+                process = subprocess.Popen(
+                    [w] + profile_args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **ipc.spawn_kwargs(),
+                )
+                return process, base
+        return None
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+
+
+def _cleanup_unattached_browser_launch(launch):
+    """Stop a browser we launched when the daemon attached somewhere else."""
+    if not launch:
+        return
+    process, profile = launch
+    if process is None or profile is None or process.poll() is not None:
+        return
+
+    from .daemon import _devtools_port_live
+
+    if _devtools_port_live(profile):
+        return
+
+    import signal
+
+    try:
+        if ipc.IS_WINDOWS:
+            process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _open_chrome_inspect():
@@ -963,7 +1704,7 @@ def run_doctor():
         mark = "ok  " if ok else "FAIL"
         print(f"  [{mark}] {label}{(' — ' + detail) if detail else ''}")
 
-    print("browser-harness doctor")
+    print(f"{cli_name()} doctor")
     print(f"  platform          {platform.system()} {platform.release()}")
     print(f"  python            {sys.version.split()[0]}")
     print(f"  version           {cur_display} ({mode})")
@@ -989,9 +1730,38 @@ def run_doctor():
             print(f"        {conn['name']} — active page: {title} — {url}")
         else:
             print(f"        {conn['name']} — active page: (no real page)")
-    row("Browser Use cloud auth", cloud_auth, auth_state.get("source") or auth_state.get("reason") or "optional: browser-harness auth login")
+    row("Browser Use cloud auth", cloud_auth, auth_state.get("source") or auth_state.get("reason") or f"optional: {cli_name()} auth login")
     # Core health = chrome + daemon. Cloud auth is optional.
     return 0 if (chrome and daemon) else 1
+
+
+def run_doctor_json(require_existing_daemon=False):
+    """Print a stable, non-networked runtime health report as JSON.
+
+    The strict mode is intended for trusted orchestrators that provision an
+    exact named daemon. It checks only that selected daemon and its live CDP
+    connection; it never starts, repairs, or discovers another daemon.
+    """
+    strict = bool(require_existing_daemon)
+    chrome = None if strict else _chrome_running()
+    browser_ready = daemon_browser_ready(NAME)
+    daemon = browser_ready or daemon_alive(NAME)
+    healthy = (daemon and browser_ready) if strict else (browser_ready or (chrome and daemon))
+    report = {
+        "schema_version": 1,
+        "healthy": healthy,
+        "require_existing_daemon": strict,
+        "version": _version() or None,
+        "install_mode": _install_mode(),
+        "chrome_running": chrome,
+        "daemon": {
+            "name": NAME,
+            "alive": daemon,
+            "browser_ready": browser_ready,
+        },
+    }
+    print(json.dumps(report, sort_keys=True))
+    return 0 if healthy else 1
 
 
 def _prompt_yes(question, default_yes=True, yes=False):
@@ -1005,6 +1775,30 @@ def _prompt_yes(question, default_yes=True, yes=False):
     if not ans:
         return default_yes
     return ans.startswith("y")
+
+
+def _uv_manages_browser_harness():
+    """True when `uv tool list` shows browser-harness, i.e. `uv tool upgrade` owns it.
+
+    Unknown counts as managed: if uv cannot be run or its output is unreadable we
+    stay quiet rather than tell a uv user to reinstall with pip.
+    """
+    try:
+        listed = subprocess.run(["uv", "tool", "list"], capture_output=True, text=True)
+    except OSError:
+        return True
+    if listed.returncode != 0:
+        return True
+    # `uv tool list` prints one "name vX.Y.Z" line per tool, then its executables as
+    # "- exe" lines. Match the entry name, so a tool merely containing our name (say
+    # my-browser-harness-wrapper) cannot silence the hint for a real pip install.
+    for line in (listed.stdout or "").splitlines():
+        entry = line.strip()
+        if entry.startswith("-"):
+            continue
+        if entry.split(" ", 1)[0] == "browser-harness":
+            return True
+    return False
 
 
 def run_update(yes=False):
@@ -1042,6 +1836,17 @@ def run_update(yes=False):
     elif mode == "pypi":
         tool_upgrade = subprocess.run(["uv", "tool", "upgrade", "browser-harness"])
         if tool_upgrade.returncode != 0:
+            # `uv tool upgrade` only manages what `uv tool install` put there, so a pip
+            # or pipx install fails here with "`browser-harness` is not installed" and
+            # no way forward. Point only those users at the documented install: when the
+            # tool IS uv-managed the failure is uv's own (offline, auth) and its message
+            # already stands, so adding a pip hint there would just mislead.
+            if not _uv_manages_browser_harness():
+                print(
+                    "if you installed with pip or pipx, upgrade with: "
+                    "uv tool install --python 3.12 --upgrade --force browser-harness",
+                    file=sys.stderr,
+                )
             return tool_upgrade.returncode
     else:
         print("unknown install mode; can't auto-update.", file=sys.stderr)
@@ -1052,11 +1857,8 @@ def run_update(yes=False):
     cache.pop("banner_shown_on", None)
     _cache_write(cache)
 
-    if daemon_alive():
-        if _prompt_yes("restart the running daemon so it picks up the new code?", default_yes=True, yes=yes):
-            restart_daemon()
-            print("daemon stopped; it will auto-restart on next `browser-harness` call.")
-        else:
-            print("daemon left running on old code. run `browser-harness` and it'll use the new code after the daemon recycles.")
-    print("update complete.")
+    # The daemon only holds the browser connection; new helpers work through it as
+    # is. Restarting it would make Chrome ask to Allow again. A protocol change is
+    # handled on the next call, once no other agent is using the daemon.
+    print("update complete. The running daemon keeps its browser connection.")
     return 0

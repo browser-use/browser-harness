@@ -5,14 +5,22 @@ Use **CDP for control**, **UI automation for user-visible order**.
 ## Pure CDP (portable: macOS / Linux / Windows)
 
 ```python
-tabs = list_tabs()                    # includes chrome:// pages too
+tabs = list_tabs()                    # includes chrome:// pages too; each has an owner
 real_tabs = list_tabs(include_chrome=False)
-tid = new_tab("https://example.com")  # create + attach
-switch_tab(tid)                       # attach harness to tab
-cdp("Target.activateTarget", targetId=tid)  # show it in Chrome
+tid = new_tab("https://example.com")  # your new background tab, now current
+switch_tab(tabs[0])                   # take a tab (fails: tab-taken, tab-changed)
+activate_tab(tid)                     # optional: explicitly show it in Chrome
+mark_tab(tid, "deliverable")          # keep it open for the person when you finish
+close_tab(tid)                        # only your own tabs
+release_tabs()                        # whole task finished, nothing pending: close unmarked tabs you opened, give back the rest
 print(current_tab())
 print(page_info())
 ```
+
+Owners: `"you"`, `None` (the person's, free to take) or `"taken"` (another
+agent's; no title or url, and switching to, attaching, closing or activating it
+fails with `tab-taken`). A tab whose agent has been idle for 30 minutes counts as
+free again; that agent gets `tab-released` on its next command.
 
 What CDP is good at:
 - attach to a tab
@@ -61,7 +69,11 @@ Typical tools:
 
 ## Rules that held up in practice
 
-- `switch_tab()` is **not enough** if the user expects Chrome to visibly change.
+- `switch_tab()` intentionally does **not** change Chrome's visible tab.
+- Static screenshots and normal CDP input work on the attached background tab.
+- `activate_tab()` is only for a user-requested visible switch. Rendering or
+  input trouble is not permission to foreground Chrome; use background CDP and
+  temporary focus emulation first.
 - `Target.activateTarget` is the CDP-side "show this tab".
 - `list_tabs()` includes `chrome://newtab/` by default; ask for `include_chrome=False` when you want only real pages.
 - `chrome://omnibox-popup.top-chrome/` can appear as a fake page target; ignore it for user-facing tab lists.
