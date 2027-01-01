@@ -592,13 +592,19 @@ def captcha_note():
 def wait(seconds=1.0):
     time.sleep(seconds)
 
+def _poll(check, timeout):
+    """js(check) every 0.3 s until it is true or `timeout` s passed. It is asked at least once, and once more at the
+    deadline: timeout=0 means "is it so now?", and what came during the last pause still counts."""
+    deadline = time.time() + timeout
+    while True:
+        if js(check): return True
+        left = deadline - time.time()
+        if left <= 0: return False
+        time.sleep(min(0.3, left))
+
 def wait_for_load(timeout=15.0):
     """Poll document.readyState == 'complete' or timeout."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if js("document.readyState") == "complete": return True
-        time.sleep(0.3)
-    return False
+    return _poll("document.readyState === 'complete'", timeout)
 
 def wait_for_element(selector, timeout=10.0, visible=False):
     """Poll until querySelector(selector) exists in the DOM, or timeout.
@@ -624,11 +630,7 @@ def wait_for_element(selector, timeout=10.0, visible=False):
         )
     else:
         check = f"!!document.querySelector({json.dumps(selector)})"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if js(check): return True
-        time.sleep(0.3)
-    return False
+    return _poll(check, timeout)
 
 def wait_for_network_idle(timeout=10.0, idle_ms=500):
     """Wait until all in-flight requests finish and no Network.* events arrive for idle_ms ms.
