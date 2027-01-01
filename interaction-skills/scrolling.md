@@ -6,9 +6,11 @@ Separate page scroll, nested containers, virtualized lists, and dropdown menus, 
 
 `scroll(...)` works on a tab that is not visible: it turns focus emulation on
 while the wheel turns, so Chrome draws the tab without bringing it to the front.
-A raw `cdp("Input.dispatchMouseEvent", type="mouseWheel", ...)` does not: Chrome
-leaves it unanswered there. A timeout is not permission to foreground Chrome:
-do not call `activate_tab()`.
+Chrome leaves a raw `cdp("Input.dispatchMouseEvent", type="mouseWheel", ...)`
+unanswered there. Around a raw event do the same by hand: call
+`cdp("Emulation.setFocusEmulationEnabled", enabled=True)`, send the event, wait
+for one `requestAnimationFrame`, and turn the emulation off in a `finally`.
+A timeout is not permission to foreground Chrome: do not call `activate_tab()`.
 
 If background scrolling still fails, stop and name that exact limitation.
 Call `activate_tab()` only when the user explicitly asks to see or visibly

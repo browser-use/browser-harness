@@ -396,13 +396,14 @@ def scroll(x, y, dy=-300, dx=0):
 
     A hidden tab draws no frames, and Chrome does not answer a wheel event there:
     the call hung until it timed out. Focus emulation makes the tab draw without
-    bringing it to the front; it is on only while the wheel turns."""
+    bringing it to the front; it is on only while the wheel turns. Where the caller
+    has already turned it on, the tab is not hidden, and it stays on."""
     wheel = dict(type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
     if not _is_hidden_tab():
         cdp("Input.dispatchMouseEvent", **wheel)
         return
-    cdp("Emulation.setFocusEmulationEnabled", enabled=True)
     try:
+        cdp("Emulation.setFocusEmulationEnabled", enabled=True)
         cdp("Input.dispatchMouseEvent", **wheel)
         # The page moves in the frame after the answer. Turned off before it, the page stayed one wheel event behind.
         js("new Promise(r => requestAnimationFrame(() => r(true)))")

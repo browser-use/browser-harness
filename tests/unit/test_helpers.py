@@ -1,6 +1,7 @@
 import os
 import tempfile
 import time
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -368,8 +369,13 @@ def test_fill_input_no_clear_skips_ctrl_a():
 
 # --- scroll ---
 
-def _scroll_calls(visibility, fail_wheel=False):
-    """What scroll() sends to a tab whose visibilityState is `visibility` (an exception: the page does not answer)."""
+WHEEL = ("Input.dispatchMouseEvent", None)
+FOCUS_ON, FOCUS_OFF = (("Emulation.setFocusEmulationEnabled", on) for on in (True, False))
+
+
+def _scroll_calls(visibility, fails=None):
+    """What scroll() sends to a tab whose visibilityState is `visibility` (an exception: the page does not answer).
+    `fails` is a call that does not go through: its error has to reach the caller."""
     sent = []
 
     def fake_cdp(method, **params):
@@ -377,29 +383,29 @@ def _scroll_calls(visibility, fail_wheel=False):
             if isinstance(visibility, Exception):
                 raise visibility
             return {"result": {"value": visibility}}
-        sent.append((method, params.get("enabled")))
-        if fail_wheel and method == "Input.dispatchMouseEvent":
+        sent.append("frame" if "requestAnimationFrame" in params.get("expression", "") else (method, params.get("enabled")))
+        if sent[-1] == fails:
             raise RuntimeError("no such tab")
         return {"result": {"value": True}}
 
     with patch("browser_harness.helpers.cdp", side_effect=fake_cdp):
-        try:
+        with pytest.raises(RuntimeError, match="no such tab") if fails else nullcontext():
             helpers.scroll(10, 20, dy=300)
-        except RuntimeError:
-            assert fail_wheel
     return sent
 
 
 @pytest.mark.parametrize("visibility", ["visible", TimeoutError("dialog")])
 def test_scroll_only_turns_the_wheel_on_a_visible_tab(visibility):
-    assert _scroll_calls(visibility) == [("Input.dispatchMouseEvent", None)]
+    assert _scroll_calls(visibility) == [WHEEL]
 
 
-@pytest.mark.parametrize("fail_wheel", [False, True])
-def test_scroll_emulates_focus_while_the_wheel_turns_on_a_hidden_tab(fail_wheel):
-    sent = _scroll_calls("hidden", fail_wheel)
-    assert sent[:2] == [("Emulation.setFocusEmulationEnabled", True), ("Input.dispatchMouseEvent", None)]
-    assert sent[-1] == ("Emulation.setFocusEmulationEnabled", False)
+@pytest.mark.parametrize("fails, want", [
+    (None, [FOCUS_ON, WHEEL, "frame", FOCUS_OFF]),
+    (WHEEL, [FOCUS_ON, WHEEL, FOCUS_OFF]),
+    (FOCUS_ON, [FOCUS_ON, FOCUS_OFF]),  # Chrome may have turned it on although the answer was lost
+])
+def test_scroll_emulates_focus_while_the_wheel_turns_on_a_hidden_tab(fails, want):
+    assert _scroll_calls("hidden", fails) == want
 
 
 # --- wait_for_element ---
