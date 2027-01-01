@@ -599,7 +599,7 @@ def _poll(check, timeout):
     while True:
         if js(check): return True
         left = deadline - time.time()
-        if left <= 0: return False
+        if not left > 0: return False  # NaN too, or it would never end
         time.sleep(min(0.3, left))
 
 def wait_for_load(timeout=15.0):

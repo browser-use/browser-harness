@@ -392,9 +392,10 @@ def test_wait_for_element_returns_false_on_timeout():
 @pytest.mark.parametrize("wait", [lambda timeout: helpers.wait_for_element("#target", timeout=timeout), helpers.wait_for_load])
 def test_waits_ask_the_page_even_with_a_zero_timeout(wait):
     # timeout=0 returned False without asking: an element that is there was reported as missing.
-    for there in (True, False):
-        with patch("browser_harness.helpers.js", return_value=there) as js:
-            assert wait(0) is there
+    # NaN is no time either, and the wait has to end.
+    for timeout, there in ((0, True), (0, False), (float("nan"), False)):
+        with patch("browser_harness.helpers.js", side_effect=[there]) as js:
+            assert wait(timeout) is there
         js.assert_called_once()
 
 
