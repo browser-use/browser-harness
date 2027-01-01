@@ -389,6 +389,28 @@ def test_wait_for_element_returns_false_on_timeout():
         assert helpers.wait_for_element("#missing", timeout=1.0) is False
 
 
+@pytest.mark.parametrize("wait", [lambda timeout: helpers.wait_for_element("#target", timeout=timeout), helpers.wait_for_load])
+def test_waits_ask_the_page_even_with_a_zero_timeout(wait):
+    # timeout=0 returned False without asking: an element that is there was reported as missing.
+    # NaN is no time either, and the wait has to end.
+    for timeout, there in ((0, True), (0, False), (float("nan"), False)):
+        with patch("browser_harness.helpers.js", side_effect=[there]) as js:
+            assert wait(timeout) is there
+        js.assert_called_once()
+
+
+@pytest.mark.parametrize("wait", [lambda timeout: helpers.wait_for_element("#target", timeout=timeout), helpers.wait_for_load])
+def test_waits_ask_once_more_at_the_deadline(wait):
+    # What came after the last 0.3 s pause began was reported as missing.
+    clock = [100.0]
+    with patch("browser_harness.helpers.js", side_effect=lambda *_: clock[0] >= 100.45), \
+         patch("browser_harness.helpers.time") as mock_time:
+        mock_time.time.side_effect = lambda: clock[0]
+        mock_time.sleep.side_effect = lambda s: clock.__setitem__(0, clock[0] + s)
+        assert wait(0.5) is True
+    assert clock[0] == pytest.approx(100.5)
+
+
 def test_wait_for_element_visible_uses_check_visibility():
     js_exprs = []
 
