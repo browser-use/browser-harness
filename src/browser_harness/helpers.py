@@ -383,8 +383,31 @@ def press_key(key, modifiers=0):
         cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
     cdp("Input.dispatchKeyEvent", type="keyUp", **base)
 
+def _is_hidden_tab():
+    """Whether another tab is in front of the current one. Unknown (a dialog is open, no page) counts as visible."""
+    try:
+        r = cdp("Runtime.evaluate", expression="document.visibilityState", returnByValue=True, _response_timeout=5)
+        return r["result"].get("value") == "hidden"
+    except Exception:
+        return False
+
 def scroll(x, y, dy=-300, dx=0):
-    cdp("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
+    """Turn the mouse wheel at viewport (x, y): dy > 0 scrolls down, dx > 0 right.
+
+    A hidden tab draws no frames, and Chrome does not answer a wheel event there:
+    the call hung until it timed out. Focus emulation makes the tab draw without
+    bringing it to the front; it is on only while the wheel turns."""
+    wheel = dict(type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
+    if not _is_hidden_tab():
+        cdp("Input.dispatchMouseEvent", **wheel)
+        return
+    cdp("Emulation.setFocusEmulationEnabled", enabled=True)
+    try:
+        cdp("Input.dispatchMouseEvent", **wheel)
+        # The page moves in the frame after the answer. Turned off before it, the page stayed one wheel event behind.
+        js("new Promise(r => requestAnimationFrame(() => r(true)))")
+    finally:
+        cdp("Emulation.setFocusEmulationEnabled", enabled=False)
 
 
 # --- visual ---

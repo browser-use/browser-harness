@@ -366,6 +366,42 @@ def test_fill_input_no_clear_skips_ctrl_a():
     assert "Backspace" not in keys_seen
 
 
+# --- scroll ---
+
+def _scroll_calls(visibility, fail_wheel=False):
+    """What scroll() sends to a tab whose visibilityState is `visibility` (an exception: the page does not answer)."""
+    sent = []
+
+    def fake_cdp(method, **params):
+        if params.get("expression") == "document.visibilityState":
+            if isinstance(visibility, Exception):
+                raise visibility
+            return {"result": {"value": visibility}}
+        sent.append((method, params.get("enabled")))
+        if fail_wheel and method == "Input.dispatchMouseEvent":
+            raise RuntimeError("no such tab")
+        return {"result": {"value": True}}
+
+    with patch("browser_harness.helpers.cdp", side_effect=fake_cdp):
+        try:
+            helpers.scroll(10, 20, dy=300)
+        except RuntimeError:
+            assert fail_wheel
+    return sent
+
+
+@pytest.mark.parametrize("visibility", ["visible", TimeoutError("dialog")])
+def test_scroll_only_turns_the_wheel_on_a_visible_tab(visibility):
+    assert _scroll_calls(visibility) == [("Input.dispatchMouseEvent", None)]
+
+
+@pytest.mark.parametrize("fail_wheel", [False, True])
+def test_scroll_emulates_focus_while_the_wheel_turns_on_a_hidden_tab(fail_wheel):
+    sent = _scroll_calls("hidden", fail_wheel)
+    assert sent[:2] == [("Emulation.setFocusEmulationEnabled", True), ("Input.dispatchMouseEvent", None)]
+    assert sent[-1] == ("Emulation.setFocusEmulationEnabled", False)
+
+
 # --- wait_for_element ---
 
 def test_wait_for_element_returns_true_when_found_immediately():
