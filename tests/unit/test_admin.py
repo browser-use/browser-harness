@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import signal
@@ -157,15 +158,97 @@ def test_update_banner_remains_enabled_by_default(monkeypatch):
     monkeypatch.setattr(admin, "_cache_read", lambda: {"banner_shown_on": "1970-01-01"})
     called = []
 
-    def fake_check_for_update():
-        called.append(True)
+    def fake_check_for_update(wait=True):
+        called.append(wait)
         return "0.1.0", "0.1.0", False
 
     monkeypatch.setattr(admin, "check_for_update", fake_check_for_update)
 
     admin.print_update_banner()
 
-    assert called == [True]
+    assert called == [False]
+
+
+@pytest.fixture
+def version_lookups(monkeypatch, tmp_path):
+    """The browser-harness command at 0.1.0 with an empty version cache; returns the detached lookups it starts."""
+    monkeypatch.delenv("BH_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("BH_CLIENT", raising=False)
+    monkeypatch.setattr("sys.argv", ["/usr/local/bin/browser-harness"])
+    monkeypatch.setattr(admin, "VERSION_CACHE", tmp_path / "version-cache.json")
+    monkeypatch.setattr(admin, "_version", lambda: "0.1.0")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("the call must not wait for PyPI"))
+    started = []
+    monkeypatch.setattr("subprocess.Popen", lambda args, **k: started.append(args))
+    return started
+
+
+def test_update_banner_looks_up_the_release_in_the_background(version_lookups, monkeypatch, capsys):
+    admin.print_update_banner()
+    assert len(version_lookups) == 1
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: io.BytesIO(b'{"info": {"version": "0.2.0"}}'))
+    exec(version_lookups[0][-1])
+    admin.print_update_banner()
+    admin.print_update_banner()
+
+    assert capsys.readouterr().err.count("update available: 0.1.0 -> 0.2.0") == 1
+    assert len(version_lookups) == 1
+
+
+def test_update_banner_retries_a_failed_lookup_once_an_hour(version_lookups):
+    admin.print_update_banner()
+    admin.print_update_banner()
+    assert len(version_lookups) == 1
+
+    admin.VERSION_CACHE.write_text(json.dumps({"tried_at": time.time() - admin.VERSION_RETRY}))
+    admin.print_update_banner()
+    assert len(version_lookups) == 2
+
+
+def test_update_banner_starts_no_lookup_when_the_attempt_cannot_be_stored(version_lookups):
+    admin.VERSION_CACHE.mkdir()
+
+    admin.print_update_banner()
+
+    assert version_lookups == []
+
+
+def test_two_calls_at_the_same_moment_start_one_lookup(version_lookups, monkeypatch):
+    write = admin._cache_write
+
+    def second_call_before_the_first_one_stores_its_attempt(data):
+        monkeypatch.setattr(admin, "_cache_write", write)
+        admin.print_update_banner()
+        return write(data)
+
+    monkeypatch.setattr(admin, "_cache_write", second_call_before_the_first_one_stores_its_attempt)
+    admin.print_update_banner()
+
+    assert len(version_lookups) == 1
+
+
+def test_release_lookup_keeps_the_banner_date_stored_while_it_waited(version_lookups, monkeypatch):
+    def another_call_shows_the_banner_before_pypi_answers(*a, **k):
+        admin._cache_write({"banner_shown_on": "2027-01-02"})
+        return io.BytesIO(b'{"info": {"version": "0.2.0"}}')
+
+    monkeypatch.setattr("urllib.request.urlopen", another_call_shows_the_banner_before_pypi_answers)
+    admin._latest_release_tag()
+
+    cache = json.loads(admin.VERSION_CACHE.read_text())
+    assert (cache["tag"], cache["banner_shown_on"]) == ("0.2.0", "2027-01-02")
+
+
+def test_update_banner_shows_an_older_cached_release_without_waiting(version_lookups, capsys):
+    admin.VERSION_CACHE.write_text(json.dumps({"tag": "0.2.0", "fetched_at": time.time() - admin.VERSION_CACHE_TTL}))
+
+    admin.print_update_banner()
+
+    assert "update available: 0.1.0 -> 0.2.0" in capsys.readouterr().err
+    assert len(version_lookups) == 1
+    assert {"tag", "fetched_at", "tried_at", "banner_shown_on"} == set(json.loads(admin.VERSION_CACHE.read_text()))
 
 
 @pytest.mark.parametrize("argv0, client", [

@@ -154,6 +154,7 @@ BU_API = "https://api.browser-use.com/api/v3"
 PYPI_JSON = "https://pypi.org/pypi/browser-harness/json"
 VERSION_CACHE = paths.config_dir() / "version-cache.json"
 VERSION_CACHE_TTL = 24 * 3600
+VERSION_RETRY = 3600
 DOCTOR_TEXT_LIMIT = 140
 
 
@@ -1342,6 +1343,7 @@ def _cache_read():
 
 
 def _cache_write(data):
+    """True if the data was stored."""
     try:
         VERSION_CACHE.parent.mkdir(parents=True, exist_ok=True)
         VERSION_CACHE.write_text(json.dumps(data))
@@ -1349,22 +1351,47 @@ def _cache_write(data):
             os.chmod(VERSION_CACHE, 0o600)
         except OSError:
             pass
+        return True
+    except OSError:
+        return False
+
+
+def _start_release_lookup():
+    """Ask PyPI from a detached process, at most once an hour."""
+    now = time.time()
+    try:
+        with _spawn_lock("version-check", timeout=0) as lock:
+            if lock.fd is None:
+                return
+            cache = _cache_read()
+            # Without a stored tried_at every call would start another process.
+            if now - cache.get("tried_at", 0) < VERSION_RETRY or not _cache_write({**cache, "tried_at": now}):
+                return
+        subprocess.Popen(
+            [sys.executable, "-P", "-c", "from browser_harness.admin import _latest_release_tag; _latest_release_tag()"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **ipc.spawn_kwargs(),
+        )
     except OSError:
         pass
 
 
-def _latest_release_tag(force=False):
-    """Return latest PyPI version, or None. Cached for 24h to avoid hammering PyPI."""
+def _latest_release_tag(force=False, wait=True):
+    """Return latest PyPI version, or None. Cached for 24h to avoid hammering PyPI.
+    wait=False returns the cached version, however old, and refreshes it in the background."""
     cache = _cache_read()
     now = time.time()
     if not force and cache.get("tag") and now - cache.get("fetched_at", 0) < VERSION_CACHE_TTL:
         return cache["tag"]
+    if not wait:
+        _start_release_lookup()
+        return cache.get("tag")
     try:
         tag = json.loads(urllib.request.urlopen(PYPI_JSON, timeout=5).read()).get("info", {}).get("version") or ""
     except Exception:
         return cache.get("tag")  # fall back to last known
     tag = tag.lstrip("v")
-    _cache_write({**cache, "tag": tag, "fetched_at": now})
+    # Read again: another call may have stored banner_shown_on while this one waited for PyPI.
+    _cache_write({**_cache_read(), "tag": tag, "fetched_at": now})
     return tag or None
 
 
@@ -1381,10 +1408,10 @@ def _version_tuple(v):
     return (*nums, pre_rank, pre_num)
 
 
-def check_for_update():
+def check_for_update(wait=True):
     """(current, latest, newer_available). latest may be None if the API was unreachable and no cache exists."""
     cur = _version()
-    latest = _latest_release_tag()
+    latest = _latest_release_tag(wait=wait)
     newer = bool(cur and latest and _version_tuple(latest) > _version_tuple(cur))
     return cur, latest, newer
 
@@ -1411,12 +1438,12 @@ def print_update_banner(out=None):
     today = time.strftime("%Y-%m-%d")
     if cache.get("banner_shown_on") == today:
         return
-    cur, latest, newer = check_for_update()
+    cur, latest, newer = check_for_update(wait=False)
     if not newer:
         return
     print(f"[browser-harness] update available: {cur} -> {latest}", file=out)
     print(f"[browser-harness] agents: run `browser-harness --update -y` to upgrade and restart the daemon", file=out)
-    _cache_write({**cache, "banner_shown_on": today})
+    _cache_write({**_cache_read(), "banner_shown_on": today})
 
 
 def _chrome_running():
