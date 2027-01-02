@@ -749,7 +749,7 @@ def upload_file(target, path):
     downloads folder, so there the bytes go through the page as File objects (input and change fire, untrusted)."""
     paths = [path] if isinstance(path, str) else list(path)
     if isinstance(target, str):
-        doc = cdp("DOM.getDocument", depth=-1)
+        doc = cdp("DOM.getDocument", depth=0)  # -1 sends the whole page, then an event for each of its DOM changes
         nid = cdp("DOM.querySelector", nodeId=doc["root"]["nodeId"], selector=target)["nodeId"]
         if not nid: raise RuntimeError(f"no element for {target}")
         node = {"nodeId": nid}
