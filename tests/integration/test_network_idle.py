@@ -30,6 +30,10 @@ PAGES = {
     "/worker": "<h1>worker</h1><script>const src = () => URL.createObjectURL(new Blob(['1'], {{type: 'text/javascript'}}));"
                "new Worker(src()); new Worker('/w.js'); new Worker(src()).terminate(); new SharedWorker(src())</script>",
     "/w.js": "1",
+    # sends the picked file slowly, then changes more elements than the daemon keeps events
+    "/upload": '<input type="file"><div>' + "<p></p>" * 600 + "</div><script>const busy = new Promise(done => document.querySelector('input').onchange = () => {{"
+               "fetch('/slow').then(() => document.title = 'sent');"
+               "setTimeout(() => {{ document.querySelectorAll('p').forEach(p => p.id = 'x'); done() }}, 100) }})</script>",
 }
 
 
@@ -130,3 +134,14 @@ goto_url("BASE/swap"); ok = wait_for_network_idle()
 print(json.dumps({"ok": ok, "img": js("frames[0].document.images[0]?.complete")}))
 """))
     assert r == {"ok": True, "img": True}, r
+
+
+def test_upload_on_a_busy_page_holds_idle_until_it_is_sent(harness):
+    # Events for the page's own DOM changes would push the request out of the daemon's event buffer.
+    r = json.loads(harness("""
+import json
+goto_url("BASE/upload"); wait_for_load()
+upload_file("input", json.__file__); js("busy")
+print(json.dumps({"ok": wait_for_network_idle(), "title": js("document.title")}))
+"""))
+    assert r == {"ok": True, "title": "sent"}, r

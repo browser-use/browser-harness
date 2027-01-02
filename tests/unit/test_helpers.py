@@ -983,6 +983,7 @@ def _upload(tmp_path, set_files_error=None, target="input[type=file]"):
 
 def test_upload_file_sets_paths_when_the_browser_takes_them(tmp_path):
     calls = _upload(tmp_path)
+    assert calls[0] == ("DOM.getDocument", {"depth": 0})
     assert calls[-1] == ("DOM.setFileInputFiles", {"files": [str(tmp_path / "cv.txt")], "nodeId": 7})
 
 
