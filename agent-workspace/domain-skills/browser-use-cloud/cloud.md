@@ -106,8 +106,9 @@ Returns the same shape as the listing items:
 }
 ```
 
-`browser_harness.admin.list_cloud_profiles()` already wraps the listing
-+ per-id GET; prefer it unless you need raw access.
+`browser_harness.admin.list_cloud_profiles()` already wraps the listing,
+plus the per-id GET for an item without `cookieDomains`; prefer it unless
+you need raw access.
 
 ## Companion script: `cleanup-zombies.py`
 
