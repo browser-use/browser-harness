@@ -879,6 +879,30 @@ def test_start_remote_daemon_does_not_stop_created_browser_on_success(monkeypatc
     ]
 
 
+def test_profile_name_lookup_fetches_only_page_items_without_cookie_domains(monkeypatch):
+    """One detail request per profile made a cloud browser start by profileName slower with every profile."""
+    used = "2026-12-01T00:00:00Z"
+    page = [
+        {"id": "p0", "name": "home", "userId": "u0", "cookieDomains": ["a.example"], "lastUsedAt": used},
+        {"id": "p1", "name": "work", "userId": None, "cookieDomains": None, "lastUsedAt": None},
+        {"id": "p2", "name": "old"},
+        {"id": "p3", "name": "shop", "userId": "u3", "cookieDomains": [], "lastUsedAt": used},
+    ]
+    detail = {"id": "p2", "name": "old", "userId": "u2", "cookieDomains": ["b.example"], "lastUsedAt": used}
+    responses = {"/profiles?pageSize=100&pageNumber=1": {"items": page, "totalItems": 4}, "/profiles/p2": detail}
+    calls = []
+
+    def fake_browser_use(path, method, body=None):
+        calls.append((path, method))
+        return responses[path]
+
+    monkeypatch.setattr(admin, "_browser_use", fake_browser_use)
+
+    assert admin.list_cloud_profiles() == [page[0], {**page[1], "cookieDomains": []}, detail, page[3]]
+    assert calls == [("/profiles?pageSize=100&pageNumber=1", "GET"), ("/profiles/p2", "GET")]
+    assert admin._resolve_profile_name("work") == "p1"
+
+
 # --- restart_daemon: PID-reuse safety ---
 
 def test_restart_daemon_does_not_signal_when_daemon_unreachable(monkeypatch, tmp_path):
