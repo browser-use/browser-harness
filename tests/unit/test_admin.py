@@ -899,8 +899,8 @@ def test_profile_name_lookup_fetches_only_page_items_without_cookie_domains(monk
     monkeypatch.setattr(admin, "_browser_use", fake_browser_use)
 
     assert admin.list_cloud_profiles() == [page[0], {**page[1], "cookieDomains": []}, detail, page[3]]
-    assert calls == [("/profiles?pageSize=100&pageNumber=1", "GET"), ("/profiles/p2", "GET")]
     assert admin._resolve_profile_name("work") == "p1"
+    assert calls == [("/profiles?pageSize=100&pageNumber=1", "GET"), ("/profiles/p2", "GET")] * 2
 
 
 # --- restart_daemon: PID-reuse safety ---
