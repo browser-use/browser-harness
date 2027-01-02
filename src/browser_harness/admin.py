@@ -1171,7 +1171,8 @@ def list_cloud_profiles():
         if not items:
             break
         for p in items:
-            detail = _browser_use(f"/profiles/{p['id']}", "GET")
+            # cookieDomains can be null; only a missing key needs the detail request.
+            detail = p if "cookieDomains" in p else _browser_use(f"/profiles/{p['id']}", "GET")
             out.append({
                 "id": detail["id"],
                 "name": detail.get("name"),
