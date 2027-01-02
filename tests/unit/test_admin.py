@@ -229,6 +229,18 @@ def test_two_calls_at_the_same_moment_start_one_lookup(version_lookups, monkeypa
     assert len(version_lookups) == 1
 
 
+def test_release_lookup_keeps_the_banner_date_stored_while_it_waited(version_lookups, monkeypatch):
+    def another_call_shows_the_banner_before_pypi_answers(*a, **k):
+        admin._cache_write({"banner_shown_on": "2027-01-02"})
+        return io.BytesIO(b'{"info": {"version": "0.2.0"}}')
+
+    monkeypatch.setattr("urllib.request.urlopen", another_call_shows_the_banner_before_pypi_answers)
+    admin._latest_release_tag()
+
+    cache = json.loads(admin.VERSION_CACHE.read_text())
+    assert (cache["tag"], cache["banner_shown_on"]) == ("0.2.0", "2027-01-02")
+
+
 def test_update_banner_shows_an_older_cached_release_without_waiting(version_lookups, capsys):
     admin.VERSION_CACHE.write_text(json.dumps({"tag": "0.2.0", "fetched_at": time.time() - admin.VERSION_CACHE_TTL}))
 

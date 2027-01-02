@@ -1390,7 +1390,8 @@ def _latest_release_tag(force=False, wait=True):
     except Exception:
         return cache.get("tag")  # fall back to last known
     tag = tag.lstrip("v")
-    _cache_write({**cache, "tag": tag, "fetched_at": now})
+    # Read again: another call may have stored banner_shown_on while this one waited for PyPI.
+    _cache_write({**_cache_read(), "tag": tag, "fetched_at": now})
     return tag or None
 
 
